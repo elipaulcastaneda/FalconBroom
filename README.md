@@ -1,57 +1,62 @@
-# FalconBroom
+# FalconBroom — Data Preparation Automation for Business Professionals
 
-License: proprietary beta license. See [LICENSE](LICENSE).
+FalconBroom is a data preparation automation application designed for non-technical business professionals who need to clean, combine, transform and prepare data without building complex data pipelines or writing extensive code. It aims to reduce time spent on repetitive spreadsheet cleanup, inconsistent data formatting, data wrangling and preparation for business reporting and analysis.
 
-## Prototype scaffold
+**Status:** Pre-release Windows desktop beta for personal or internal business evaluation. The public repository is available under a proprietary [beta software license](LICENSE), not an open-source license.
 
-This repository now contains a minimal Python prototype for data profiling and cleaning.
+[Official website](https://falconbroom.com/) · [Download the Windows beta](https://github.com/elipaulcastaneda/FalconBroom/releases) · [Installation guide](docs/installation.md)
 
-- Backend API: `fbroom/main.py` (FastAPI)
-- Core engine: `fbroom/engine.py`
-- Recipe models: `fbroom/recipe_schema.py`
-- CLI: `fbroom/cli.py`
-- Design notes: `design.md`
-- Dependencies: `requirements.txt`
+## Who is FalconBroom for?
 
-Development notes for Tauri:
+- Individual non-data business professionals, regardless of employer size
+- Operations and administrative teams
+- Finance and accounting professionals
+- Sales and marketing teams
+- Business analysts who frequently prepare spreadsheets and CSV data
+- Small and midsize businesses, particularly organizations with 20–500 employees
 
-- The prototype backend listens on a HTTP port. For Tauri development use a dedicated dev port (3005) to avoid conflicts with other apps. The backend can be started with:
+## What can FalconBroom do?
 
-```bash
-python -m uvicorn fbroom.main:app --reload --port 3005
-```
+The project is designed to support the following data preparation workflows:
 
-- The Tauri frontend should be configured during dev to call `http://127.0.0.1:3005` for API requests.
+- Profile datasets and identify data quality issues.
+- Suggest data cleaning and transformation operations.
+- Interpret natural-language data preparation instructions.
+- Preview transformations before applying them.
+- Combine data from multiple sources.
+- Create reusable transformation recipes for repeatable workflows.
+- Export prepared data for downstream reporting and analysis.
 
-Next steps: scaffold a small Tauri frontend that calls the `/profile`, `/suggest`, and `/apply` endpoints, and add dataset connectors (S3/DB) as needed.
+These describe the project's capabilities and intended workflows; the downloadable beta may differ from the current source branch. Consult the [published release](https://github.com/elipaulcastaneda/FalconBroom/releases) for available builds. Not every source connector or security feature documented in this repository is necessarily available in that installer.
 
-Demo and file picking
-- A small demo dataset is available at `data/demo/customers.csv`.
-- A sample recipe is at `samples/demo_recipe.json` which runs imputations and normalization and writes to `data/output/customers_cleaned.csv`.
-- The frontend now uploads files directly from the Source tab. Local exports of Google Workspace files work when you upload the exported `.docx`, `.xlsx`, or `.pptx` file.
+## Getting started
 
-Prompt guidance
----------------
+1. Download the Windows beta installer from [GitHub Releases](https://github.com/elipaulcastaneda/FalconBroom/releases).
+2. Read the [installation guide](docs/installation.md) and beta limitations before evaluating the app.
+3. Try a synthetic dataset, such as [sample customer data](samples/demo/customers.csv). Keep a backup of the original.
+4. In the app, use the Source tab to upload data, suggest or specify preparation steps, preview the results, and apply the recipe when satisfied. Review the output before relying on it.
 
-Short, clear phrases work best. When asking the parser to move or copy values between columns, include a clarifying type or quantifier when possible. Supported clarifying terms include (but are not limited to):
+## Documentation
 
-- quantity/selection words: `all`, `values`, `entries`, `items`, `rows`, `records`
-- type hints: `numeric`, `number`, `digits`, `string`, `text`, `letters`, `alpha`, `alphabetic`, `alphanumeric`, `chars`, `characters`, `date`, `postal`, `zip`, `city`
-- negation forms: `non-numeric`, `non-numerical`, `not numeric`
+| Guide | Description |
+| --- | --- |
+| [Installation](docs/installation.md) | Windows beta download and evaluation guidance |
+| [Prompt guide](docs/prompt-guide.md) | Natural-language instructions and examples |
+| [Supported sources](docs/supported-sources.md) | File uploads and backend source connectors |
+| [Development](docs/development.md) | Architecture, backend and frontend setup, local development |
+| [API reference](docs/api-reference.md) | Existing API examples and interactive API documentation |
+| [Building](docs/building.md) | Packaging notes and installer build guidance |
+| [Security](docs/security.md) | Current-source security notes, limitations and release checks |
 
-Examples:
+## Beta limitations and privacy
 
-- "Move all non-numerical values from postal_code to city, then drop col_6."
-- "Move values from col_6 to postal_code, then drop col_6."
-- "Move digits from zip_code to postal_code."
+Use synthetic or non-sensitive data during evaluation. The software is pre-release and may contain bugs or lose data; keep backups and verify outputs. Online authentication and optional remote services may be involved. Do not assume that all data stays local, that the beta is suitable for regulated or sensitive information, or that features described on the main branch are already available in a published installer.
 
-If your instruction is very terse (e.g., "Move A to B"), the parser may need more context; adding a clarifying token like `values` or a type hint reduces ambiguity.
+See the [test-data policy](PRIVACY.md), [draft customer privacy notice](docs/customer-privacy-notice-draft.md), and [security notes](docs/security.md) for details. The draft notice is not a finalized customer privacy policy.
 
-Google Drive authenticated fetches
-- To fetch Google Docs, Sheets, and Slides shortcuts directly from Drive, set `FALCONBROOM_GOOGLE_DRIVE_ACCESS_TOKEN` to a valid OAuth access token.
-- The backend will export Google Workspace files through the Drive API when a shortcut JSON contains a Drive URL or file ID.
-- If no token is configured, Google shortcut uploads still persist as metadata, and local exports continue to work.
+## License
 
+<<<<<<< HEAD
 Source connector support
 - The API accepts local files, `file://` URIs, `http://` and `https://` downloads, `s3://bucket/key` objects, and warehouse-style URIs for SQLite or DuckDB.
 - Warehouse URIs materialize query results to a cached CSV before profiling or previewing them, for example `sqlite:///data/demo/sample.db?table=people` or `duckdb:///data/demo/sample.duckdb?query=SELECT%20*%20FROM%20people`.
@@ -299,3 +304,6 @@ Response (excerpt):
 	]
 }
 ```
+=======
+FalconBroom is proprietary beta software. See [LICENSE](LICENSE) for the terms of personal and internal business evaluation.
+>>>>>>> e9d50dd2c78a817b31f7e512b0137e9fc89bbb40
