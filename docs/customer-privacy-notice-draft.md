@@ -78,6 +78,93 @@ checkpoints, drafts and upload-history entries by account and trusted project
 on this device. Workflow data stays on the device; Supabase verifies identity.
 Existing shared workspace and browser records are not automatically assigned
 or imported. Older installers do not include this change.
+Reusable workflow definitions and their run history are stored in the same
+account-scoped encrypted desktop workspace. A run record can contain workflow
+and input names, column names and mappings, input hashes, step summaries,
+optional join settings and additional-input paths, and an output reference; it does
+not store preview rows. Workflow processing is
+local in the standard desktop configuration. Downloaded files are plaintext
+unless you choose the encrypted ZIP option; extracted ZIP contents are also
+plaintext.
+Optional synthetic workflow test cases store the example input and expected
+output files, case name, mappings and quality-stop expectation in the
+account-scoped encrypted desktop workspace. Use synthetic data, not real
+customer data. Cases are shared across versions of their workflow family and
+run only when you choose. Test results are shown in the app, not saved as run
+history, and tests do not create output files or approve workflow versions.
+Supported XLSX workflow outputs retain workbook metadata; editing cell values
+does not sanitize that metadata. Ordinary formulas are retained. A limited
+subset of integer arithmetic and SUM, MIN, MAX and exact integer AVERAGE
+formulas is calculated locally, with no
+network requests; unsupported formulas have their cached results cleared.
+Supported references, including references from other sheets, are adjusted
+locally during structural edits; unsafe formulas cause the edit to be rejected.
+Review calculated values and verify them in a spreadsheet application. Spreadsheet
+applications may not recalculate formulas and may execute
+formula effects, including external requests, when a workbook is opened.
+Optional workflow reminders are encrypted in that account-scoped workspace and
+include the workflow name and version, reminder time and interval, and either a
+chosen folder path or a protected upload reference. They are shown inside the
+app when you are signed in. Folder reminders do not scan or read the folder;
+you choose an input manually. A reminder does not run a workflow, and
+acknowledging one does not mean a run completed.
+Separate, opt-in automatic workflow schedules are stored in the encrypted,
+account-scoped workspace. A schedule includes the approved workflow version,
+selected local file paths or protected uploads, worksheet selections, column
+mappings, timing, and any chosen local delivery folder. While the desktop app
+is open, you are signed in, and online account verification succeeds, it reads
+the exact selected files and runs due schedules locally; a run already started
+may finish after sign-out. Successfully
+read local inputs are copied into the encrypted workspace on each attempt, and
+those snapshots are retained. Run history and outputs are encrypted there.
+If you explicitly choose local delivery, either an unencrypted output copy or
+an AES-256 encrypted ZIP is written to that folder, which may be synced or
+accessible to other software. ZIP filenames and entry names remain visible.
+ZIP passphrases may be held in app-session memory, or, only if you choose,
+saved in the encrypted account-scoped schedule record on this device. The
+vault key is protected by Windows for the current Windows user. Malware or
+someone controlling that Windows account may be able to access remembered
+passphrases. Session passphrases are sent to the local desktop backend for
+scheduled checks and take precedence over a saved passphrase. Without a saved
+passphrase you must re-enter one after sign-out or restart; a due schedule
+pauses before running without one. You can forget a saved passphrase or remove
+the schedule, which also removes its saved passphrase. Deleting it does not
+change existing ZIPs or erase copies in backups. Errors,
+schema changes, blocking quality rules and interrupted runs pause the schedule.
+Branched workflows store named outputs together in the encrypted account vault.
+If you choose scheduled local delivery, selected outputs are bundled in a ZIP;
+ZIP entry names remain visible. An interruption may leave a temporary copy in
+the destination folder, including plaintext when encryption was not selected.
+Scheduled delivery and manually saved local copies check the chosen folder
+identity and use Windows directory handles to resist folder redirection during
+publication. A changed folder or an older schedule without an identity requires
+your reauthorization. File IDs can be reused, so this is not permanent proof of
+identity across restarts or volume replacement. It does not protect against
+administrators or malware running as you. Cleanup after interruptions is not
+guaranteed. Run history offers individually confirmed removal of recorded
+delivery temporary files and incomplete encrypted run bundles after verifying
+their identities. Older unrecorded delivery files are not discoverable by this
+feature, and deletion does not guarantee secure erasure.
+You can pause, resume or remove schedules, or skip a due occurrence while
+paused; removing one does not remove existing
+input snapshots, outputs or history.
+Saved join versions include join keys and expected additional-input column names.
+The reusable definition does not retain the selected input paths; run history
+records the inputs used for a particular run.
+Optional input-profile comparisons examine a user-selected baseline and current
+file locally and show aggregate counts and change indicators, not cell values.
+Profiles sample up to 20,000 rows; an optional user-selected unique key compares
+all rows in the mapped columns and reports counts only. User-selected
+additional-worksheet quality rules check local workbook sheets after edits;
+rules may check locally calculated formula results and report unavailable formulas
+according to the selected policy. Findings contain sheet names, counts and row
+numbers, not cell values. The baseline upload
+is stored in the account-scoped vault. Optional output comparisons read two
+protected run outputs locally; changed cell values are shown only on request
+and are not stored in run history. The chosen values may be visible on screen.
+You can separately choose a local folder to save an unencrypted output copy.
+Such folders may be synchronized by other software, and saved copies are not
+removed when the app's workspace is cleared.
 Software or another person with access to the same Windows user profile and
 its vault keys may still access local data; separate Windows profiles provide
 a stronger device boundary.

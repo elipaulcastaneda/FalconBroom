@@ -1143,6 +1143,18 @@ def recipe_from_plain_english(text: str, profile: Dict[str, Dict[str, Any]], sou
         for column in suggested_columns[:1]:
             steps.append(CleaningStep(action="drop_column", column=column, params={}))
     elif action == "impute":
+        aggregate = re.fullmatch(
+            r"\s*(?:fill|impute)\s+(?:the\s+)?(?:missing\s+)?(?:values?\s+)?(?:in\s+)?(?:the\s+)?"
+            r"(.+?)\s+(?:using|with)\s+(?:the\s+)?(mean|average|median)\s*",
+            text, flags=re.IGNORECASE,
+        )
+        if aggregate:
+            target_text, aggregate_name = aggregate.groups()
+            targets = [name for name in profile if name.lower() == target_text.strip().lower()]
+            if len(targets) == 1 and not any(name.lower() == aggregate_name.lower() for name in profile):
+                strategy = "mean" if aggregate_name.lower() in {"mean", "average"} else "median"
+                steps.append(CleaningStep(action="impute", column=targets[0], params={"strategy": strategy}))
+                return Recipe(sources=[{"path": source_path}], cleaning_steps=steps, joins=[], outputs=[{"path": output_path}])
         # Patterns like:
         # "fill missing AGE with AGE_EST" -> from_column
         # "fill missing AGE with average of AGE_EST" -> mean/group_mean

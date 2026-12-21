@@ -16,7 +16,7 @@ from fbroom.desktop_request_gate import DesktopRequestGate, _WindowsFileGate
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Desktop request gate uses Windows file locks")
 
 
-@pytest.mark.parametrize("route", ["/account/delete", "/join-export", "/desktop/protect-consents", "/desktop/protect-consent-jobs", "/desktop/protect-audit"])
+@pytest.mark.parametrize("route", ["/account/delete", "/join-export", "/desktop/protect-consents", "/desktop/protect-consent-jobs", "/desktop/protect-audit", "/desktop/reusable-workflows"])
 def test_exclusive_operation_waits_for_stream_and_new_requests(tmp_path, monkeypatch, route):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FALCONBROOM_DESKTOP_SECRET", "a" * 64)

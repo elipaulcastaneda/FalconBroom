@@ -351,6 +351,13 @@ def _extract_workbook_rows(source_path: Path, rows: _CsvRowSink) -> None:
         raise RuntimeError("openpyxl is not installed. Install requirements to enable spreadsheet extraction.")
 
     workbook = load_workbook(source_path, data_only=False, read_only=True)
+    try:
+        _extract_loaded_workbook_rows(workbook, source_path, rows)
+    finally:
+        workbook.close()
+
+
+def _extract_loaded_workbook_rows(workbook, source_path: Path, rows: _CsvRowSink) -> None:
     for sheet_name in workbook.sheetnames:
         sheet = workbook[sheet_name]
         for row_index, row in enumerate(sheet.iter_rows(), start=1):

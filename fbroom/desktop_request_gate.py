@@ -213,6 +213,7 @@ class DesktopRequestGate:
         ) or (
             scope["method"] == "POST" and (
                 scope["path"] in _CLEANUP_PATHS
+                or scope["path"].startswith("/desktop/reusable-workflows")
                 or (
                     scope["path"] == "/join-export"
                     and os.environ.get("FALCONBROOM_TEST_ACCOUNT_DELETION") == "1"

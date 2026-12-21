@@ -5,6 +5,7 @@ import PrivacyAdmin from './PrivacyAdmin'
 import SignIn from './components/SignIn'
 import SignOut from './components/SignOut'
 import SuggestionList from './components/SuggestionList'
+import ReusableWorkflows from './components/ReusableWorkflows'
 import { useAccountUser } from './auth'
 import tokenStore from './tokenStore'
 import { readAnalyticsConsent, saveAnalyticsConsent, shouldLoadAnalytics } from './analyticsConsent.mjs'
@@ -125,6 +126,7 @@ const NAV_ITEMS = [
   { section: "Start", id: "source", label: "Source", detail: "Profile and prompt to recipe", icon: "⟡" },
   { section: "Start", id: "uploads", label: "Uploads", detail: "Saved uploads", icon: "⇪" },
   { section: "Build", id: "joins", label: "Joins", detail: "Match and merge hints", icon: "⧉" },
+  ...(accountWorkflowEnabled ? [{ section: "Build", id: "reusable_workflows", label: "Workflows", detail: "Review and reuse recipes", icon: "↻" }] : []),
   { section: "Account", id: "settings", label: "Settings", detail: "Account & privacy", icon: "⚙" },
   ...(TEAM_ENABLED ? [{ section: "Account", id: "team", label: "Team", detail: "Team members & sharing", icon: "👥" }] : []),
 ]
@@ -327,6 +329,8 @@ export default function App() {
   const [compositePairs, setCompositePairs] = useState([])
   const [recipeFromText, setRecipeFromText] = useState(null)
   const [recipeText, setRecipeText] = useState("")
+  const [reusableWorkflowName, setReusableWorkflowName] = useState("")
+  const [reusableWorkflowSheet, setReusableWorkflowSheet] = useState("")
   const [sourceInspection, setSourceInspection] = useState(null)
   const [showAsTable, setShowAsTable] = useState(true)
   const [diagnostics, setDiagnostics] = useState(null)
@@ -467,7 +471,22 @@ export default function App() {
   const [workflowStorageError, setWorkflowStorageError] = useState('')
   const [workflowLoadAttempt, setWorkflowLoadAttempt] = useState(0)
   const [interruptedWorkflowSave, setInterruptedWorkflowSave] = useState(false)
+  const [scheduleRevision, setScheduleRevision] = useState(0)
+  const [dueReminders, setDueReminders] = useState(0)
+  const [reminderError, setReminderError] = useState('')
+  const [automaticScheduleError, setAutomaticScheduleError] = useState('')
+  const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
+  const schedulePassphrases = useRef({ owner: null, values: {} })
+  if (schedulePassphrases.current.owner !== workflowAccount.current) {
+    schedulePassphrases.current = { owner: workflowAccount.current, values: {} }
+  }
+  const passphraseOwner = workflowAccount.current
+  function setSchedulePassphrase(id, value) {
+    if (!passphraseOwner || workflowAccount.current !== passphraseOwner || schedulePassphrases.current.owner !== passphraseOwner) return
+    if (value) schedulePassphrases.current.values[id] = value
+    else delete schedulePassphrases.current.values[id]
+  }
   const [testDeletions, setTestDeletions] = useState([])
   const [browserRecoveryError, setBrowserRecoveryError] = useState('')
   const [browserDeletionPending, setBrowserDeletionPending] = useState(() => {
@@ -476,6 +495,75 @@ export default function App() {
   })
   const workflowSaveWarning = useRef(false)
   const { accountUser: remoteAccountUser, loading: accountLoading, reload: reloadAccount } = useAccountUser()
+
+  useEffect(() => {
+    setDueReminders(0)
+    setReminderError('')
+    if (!accountWorkflowEnabled || !workflowOwner || workflowOwner !== workflowAccount.current) return
+    let active = true
+    async function checkReminders() {
+      try {
+        const response = await authFetch(`${BACKEND}/desktop/reusable-workflows/schedules`)
+        if (!response.ok) throw new Error(`Could not check workflow reminders (${response.status})`)
+        const result = await response.json()
+        if (!Array.isArray(result.schedules)) throw new Error('Invalid workflow reminder response')
+        if (active) {
+          setDueReminders(result.schedules.filter(item => new Date(item.next_due).getTime() <= Date.now()).length)
+          setReminderError('')
+        }
+      } catch (error) {
+        if (active) {
+          setDueReminders(0)
+          setReminderError(String(error.message || error))
+        }
+      }
+    }
+    checkReminders()
+    const timer = setInterval(checkReminders, 60000)
+    return () => { active = false; clearInterval(timer) }
+  }, [authFetch, workflowOwner, scheduleRevision])
+
+  useEffect(() => {
+    setAutomaticScheduleError('')
+    setAutomaticScheduleNotice('')
+    if (!accountWorkflowEnabled || !workflowOwner || workflowOwner !== workflowAccount.current) return
+    let active = true
+    let checking = false
+    async function runDueSchedules() {
+      if (checking || workflowOwner !== workflowAccount.current || schedulePassphrases.current.owner !== workflowOwner) return
+      checking = true
+      try {
+        if (Object.keys(schedulePassphrases.current.values).length) {
+          if (!window.__FALCONBROOM_CONTROL_URL) throw new Error('Scheduled ZIP passphrases require the local desktop backend.')
+          const control = new URL(window.__FALCONBROOM_CONTROL_URL)
+          if (control.protocol !== 'http:' || control.hostname !== '127.0.0.1' || new URL(BACKEND).origin !== control.origin) {
+            throw new Error('Scheduled ZIP passphrases can only be sent to the local desktop backend.')
+          }
+        }
+        const response = await authFetch(`${BACKEND}/desktop/reusable-workflows/automatic-schedules/tick`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passphrases: schedulePassphrases.current.values }),
+        })
+        if (!response.ok) throw new Error(`Could not check automatic schedules (${response.status})`)
+        const result = await response.json()
+        if (active) {
+          setAutomaticScheduleError('')
+          if (result.schedule) {
+            const last = result.schedule.last_result
+            setAutomaticScheduleNotice(`${result.schedule.workflow_name}: ${last?.status || result.schedule.state}${last?.message ? ` — ${last.message}` : ''}`)
+            setScheduleRevision(value => value + 1)
+          }
+        }
+      } catch (error) {
+        if (active) setAutomaticScheduleError(String(error.message || error))
+      } finally {
+        checking = false
+      }
+    }
+    runDueSchedules()
+    const timer = setInterval(runDueSchedules, 60000)
+    return () => { active = false; clearInterval(timer) }
+  }, [authFetch, workflowOwner])
 
   useEffect(() => {
     if (window.__FALCONBROOM_INTERRUPTED_WORKFLOW_SAVE) {
@@ -1787,6 +1875,7 @@ export default function App() {
   }
 
   async function doLogout() {
+    schedulePassphrases.current = { owner: null, values: {} }
     let failed = false
     try {
       const supabase = (await import('./supabaseClient')).default
@@ -3463,6 +3552,40 @@ export default function App() {
     addToast('Accepted generated recipe', 'success')
   }
 
+  async function saveReusableWorkflow(baseWorkflow = null, blank = false) {
+    try {
+      let steps = []
+      if (!blank) {
+        const recipe = recipeText.trim() ? JSON.parse(recipeText) : recipeFromText
+        if (!recipe || !Array.isArray(recipe.cleaning_steps)) throw new Error('Generate a recipe first.')
+        if (!recipe.cleaning_steps.length) throw new Error('The recipe has no cleaning steps. Use Save blank workflow instead.')
+        if (!recipe.sources?.[0]?.path || recipe.sources[0].path !== path) {
+          throw new Error('The recipe source does not match the selected file. Generate the recipe again.')
+        }
+        steps = recipe.cleaning_steps
+      }
+      const response = await authFetch(`${BACKEND}/desktop/reusable-workflows`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: baseWorkflow ? baseWorkflow.name : reusableWorkflowName,
+          base_workflow_id: baseWorkflow ? baseWorkflow.id : null,
+          source_path: path,
+          sheet_name: reusableWorkflowSheet.trim() || null,
+          steps,
+        }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Could not save workflow')
+      setReusableWorkflowName('')
+      addToast('Workflow saved as a draft. Open Workflows to review and approve it.', 'success')
+      return result.workflow
+    } catch (error) {
+      addToast(`Could not save workflow: ${error.message}`, 'error')
+      throw error
+    }
+  }
+
   async function saveRecipe(name) {
     try {
       // If recipeText is empty (e.g. user worked from generated preview),
@@ -3934,6 +4057,9 @@ export default function App() {
   }, [])
 
   function renderTab() {
+    if (activeTab === "reusable_workflows" && accountWorkflowEnabled) {
+      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} />
+    }
     if (activeTab === "source") {
       return (
         <div className="tab-stack tab-panel">
@@ -4060,6 +4186,13 @@ export default function App() {
               <button onClick={doRecipeFromText}>Build recipe</button>
               <button onClick={doCleaningSuggestions}>Suggest columns to clean</button>
             </div>
+            {accountWorkflowEnabled && <div>
+              <h3>Start a blank workflow</h3>
+              <p>Use the selected uploaded CSV, TSV or supported XLSX file to define the columns. No cleaning steps are added; review and approve the draft in Workflows.</p>
+              <label>Workflow name <input value={reusableWorkflowName} onChange={event => setReusableWorkflowName(event.target.value)} maxLength={100} /></label>
+              <label>Worksheet name (required for multi-sheet XLSX) <input value={reusableWorkflowSheet} onChange={event => setReusableWorkflowSheet(event.target.value)} /></label>
+              <button disabled={!path || !reusableWorkflowName.trim()} onClick={() => saveReusableWorkflow(null, true).catch(() => {})}>Save blank workflow</button>
+            </div>}
           </Card>
 
           {/* Uploads moved to its own tab */}
@@ -5466,6 +5599,16 @@ export default function App() {
       </aside>
 
       <main className="main-pane">
+        {dueReminders > 0 && <div className="card" role="status">
+          {dueReminders} workflow {dueReminders === 1 ? 'reminder is' : 'reminders are'} due.
+          <button onClick={() => setActiveTab('reusable_workflows')}>Review reminders</button>
+        </div>}
+        {reminderError && <div className="card" role="alert">{reminderError}. Reminders may be unavailable.</div>}
+        {automaticScheduleError && <div className="card" role="alert">{automaticScheduleError}. Automatic runs may be unavailable.</div>}
+        {automaticScheduleNotice && <div className="card" role="status">{automaticScheduleNotice}
+          <button onClick={() => setActiveTab('reusable_workflows')}>View automatic schedules</button>
+          <button onClick={() => setAutomaticScheduleNotice('')}>Dismiss</button>
+        </div>}
         <header className="top-bar card">
           <div>
             <span className="eyebrow">{activeItem.label}</span>
@@ -5928,6 +6071,11 @@ export default function App() {
                   </select>
                 </label>
                 <button className="primary" onClick={() => saveRecipe(recipeNameRef.current?.value || `recipe_${Date.now()}`)}>Save</button>
+                {accountWorkflowEnabled && <>
+                  <label>Workflow name <input value={reusableWorkflowName} onChange={event => setReusableWorkflowName(event.target.value)} maxLength={100} /></label>
+                  <label>Worksheet name (required for multi-sheet XLSX) <input value={reusableWorkflowSheet} onChange={event => setReusableWorkflowSheet(event.target.value)} /></label>
+                  <button disabled={!reusableWorkflowName.trim()} onClick={() => saveReusableWorkflow().catch(() => {})}>Save as workflow</button>
+                </>}
                 <button onClick={doPreview} disabled={previewLoading}>Preview</button>
                 <button onClick={doApply} disabled={applyLoading}>Apply</button>
                 <button
