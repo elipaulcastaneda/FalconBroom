@@ -37,7 +37,7 @@ def test_missing_vault_key_reports_health_and_blocks_other_routes(monkeypatch, t
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "1")
     monkeypatch.setenv("FALCONBROOM_DESKTOP_SECRET", "a" * 64)
-    monkeypatch.setattr(fb.app.state, "desktop_vault_missing_key", True)
+    monkeypatch.setitem(fb.app.state._state, "desktop_vault_missing_key", True)
     client = TestClient(fb.app)
     headers = {"X-FalconBroom-Desktop-Token": "a" * 64}
 
