@@ -129,7 +129,10 @@ def test_desktop_supabase_deletion_fails_before_deleting_local_data(monkeypatch,
     assert not Path("data/account_deletions").exists()
 
 
-@pytest.mark.parametrize("control_only", [False, True])
+@pytest.mark.parametrize("control_only", [
+    pytest.param(False, marks=pytest.mark.skipif(os.name != "nt", reason="Desktop vault uses Windows DPAPI")),
+    True,
+])
 def test_real_sidecar_requires_session_secret(tmp_path, control_only):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
