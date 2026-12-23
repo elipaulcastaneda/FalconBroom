@@ -829,6 +829,7 @@ class SourceInspectSpec(BaseModel):
     path: str
     offset: int = 0
     limit: int = 100
+    sheet_name: Optional[str] = None
 
 
 class TextRecipeSpec(BaseModel):
@@ -1296,6 +1297,107 @@ def profile(spec: SourceSpec, request: Request):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _source_xlsx_bytes(path: str, user: Optional[dict]) -> Optional[bytes]:
+    source = Path(path)
+    if source.suffix.lower() == ".xlsx":
+        _require_owned_file(path, user)
+        return desktop_vault.read_bytes(source)
+
+    metadata_path = source.with_suffix(".json")
+    if not desktop_vault.exists(metadata_path):
+        return None
+    _require_owned_file(str(metadata_path), user)
+    try:
+        metadata = _read_record(metadata_path)
+    except (OSError, ValueError, TypeError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not read protected upload metadata for worksheet preview")
+        raise HTTPException(status_code=500, detail="Could not read upload metadata") from error
+    if not isinstance(metadata, dict) or metadata.get("source_kind") != "xlsx":
+        return None
+
+    original_path = metadata.get("source_path")
+    if not isinstance(original_path, str) or Path(original_path).suffix.lower() != ".xlsx":
+        raise HTTPException(status_code=409, detail="The uploaded workbook reference is invalid")
+    owned_source = _require_owned_file(original_path, user)
+    try:
+        return desktop_vault.read_bytes(owned_source)
+    except (OSError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not read protected workbook for worksheet preview")
+        raise HTTPException(status_code=500, detail="Could not read uploaded workbook") from error
+
+
+def _inspect_xlsx_table(table, path: str, sheet_name: str, offset: int, limit: int) -> dict:
+    def is_number(value: Any) -> bool:
+        if value is None:
+            return False
+        text = str(value).strip()
+        if not text:
+            return False
+        if text.startswith("(") and text.endswith(")"):
+            text = "-" + text[1:-1]
+        text = re.sub(r"[\$\£\€\¥\₹]", "", text).replace(",", "").replace(" ", "")
+        try:
+            float(text)
+            return True
+        except ValueError:
+            return False
+
+    columns = list(table.columns)
+    rows = [
+        {
+            column: value.expression if isinstance(value, strict_workflow.WorkflowFormula) else value
+            for column, value in zip(columns, row)
+        }
+        for row in table.rows
+    ]
+    diagnostics = {}
+    total = len(rows)
+    for column in columns:
+        values = [row.get(column) for row in rows]
+        missing_positions = [
+            index + 1 for index, value in enumerate(values)
+            if value is None or (isinstance(value, str) and not value.strip())
+        ][:20]
+        missing_count = sum(
+            1 for value in values
+            if value is None or (isinstance(value, str) and not value.strip())
+        )
+        unique_count = len({
+            value for value in values
+            if value is not None and value != ""
+        })
+        numeric_count = sum(
+            1 for value in values
+            if value is not None and value != "" and is_number(value)
+        )
+        diagnostics[column] = {
+            "missing_count": missing_count,
+            "missing_positions_sample": missing_positions,
+            "missing_pct": round(100 * missing_count / total, 2) if total else 0,
+            "unique_count": unique_count,
+            "mixed_type": numeric_count > 0 and numeric_count < total - missing_count,
+            "constant": unique_count <= 1,
+        }
+
+    safe_offset = max(0, int(offset))
+    safe_limit = max(1, min(int(limit), 500))
+    page = rows[safe_offset:safe_offset + safe_limit]
+    return {
+        "path": path,
+        "sheet_name": sheet_name,
+        "row_count": total,
+        "column_count": len(columns),
+        "columns": columns,
+        "rows": page,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "returned_rows": len(page),
+        "has_prev": safe_offset > 0,
+        "has_next": safe_offset + safe_limit < total,
+        "diagnostics": diagnostics,
+    }
+
+
 @app.post("/inspect")
 async def inspect(spec: SourceInspectSpec, request: Request):
     try:
@@ -1312,15 +1414,41 @@ async def inspect(spec: SourceInspectSpec, request: Request):
                     logger.info("Desktop inspection source ownership requires review")
                 else:
                     user = candidate
-        inspection = cleaner.inspect_source(spec.path, offset=spec.offset, limit=spec.limit)
+        workbook_bytes = _source_xlsx_bytes(spec.path, user)
+        if workbook_bytes is None:
+            if spec.sheet_name:
+                raise HTTPException(status_code=400, detail="Worksheet selection requires an XLSX file")
+            inspection = cleaner.inspect_source(spec.path, offset=spec.offset, limit=spec.limit)
+            sheets = []
+            selected_sheet = None
+        else:
+            try:
+                sheets = strict_workbook.list_sheets(workbook_bytes)
+                if spec.sheet_name is None and len(sheets) != 1:
+                    return {"inspection": None, "sheets": sheets, "sheet_name": None}
+                selected_sheet = spec.sheet_name or sheets[0]
+                table = strict_workbook.read_xlsx(workbook_bytes, selected_sheet)
+                inspection = _inspect_xlsx_table(
+                    table, spec.path, selected_sheet, spec.offset, spec.limit
+                )
+            except strict_workflow.WorkflowValidationError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         # persist full inspection JSON for auditing and later retrieval
         insp_id = f"inspection_{uuid4().hex[:8]}"
         dest = INSPECTIONS_DIR / f"{insp_id}.json"
         payload = {"id": insp_id, "created_at": datetime.now(timezone.utc).isoformat().replace('+00:00','Z'), "path": spec.path, "inspection": inspection}
+        if selected_sheet:
+            payload["sheet_name"] = selected_sheet
         if user:
             payload["owner"] = {"user_id": str(user["id"])}
         write_inspection(dest, payload)
-        return {"inspection": inspection, "dump_id": insp_id, "dump_path": str(dest)}
+        return {
+            "inspection": inspection,
+            "sheets": sheets,
+            "sheet_name": selected_sheet,
+            "dump_id": insp_id,
+            "dump_path": str(dest),
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -2800,7 +2928,7 @@ def _next_workflow_version(base, user):
             logger.exception("Could not read protected workflow version")
             raise HTTPException(status_code=500, detail="Could not read workflow library") from error
         if previous.get("type") == "reusable_workflow" and _record_is_owned(previous, user) and previous.get("family_id") == base["family_id"]:
-            version = max(version, previous["version"] + 1)
+            version = max(version, previous["version"] + 1, previous.get("version_high_water", 0) + 1)
     return version
 
 
@@ -3048,14 +3176,7 @@ def create_reusable_workflow(spec: ReusableWorkflowSpec, request: Request):
                     left = _reusable_workflow_join(left, strict_workflow.WorkflowTable(template.get("output_columns", template["expected_columns"]), []), template, index)[0]
             except strict_workflow.WorkflowValidationError as error:
                 raise HTTPException(status_code=400, detail=f"The saved join is incompatible with these steps: {error}") from error
-        for path in _record_files(RECIPES_DIR, "workflow_*.json"):
-            try:
-                previous = _read_record(path)
-            except (OSError, ValueError, desktop_vault.DesktopVaultError) as error:
-                logger.exception("Could not read protected workflow version")
-                raise HTTPException(status_code=500, detail="Could not read workflow library") from error
-            if previous.get("type") == "reusable_workflow" and _record_is_owned(previous, user) and previous.get("family_id") == family_id:
-                version = max(version, previous["version"] + 1)
+        version = _next_workflow_version(base, user)
     quality_rules = None
     post_steps = None
     if spec.base_workflow_id:
@@ -3361,15 +3482,7 @@ def save_reusable_join_version(workflow_id: str, spec: ReusableWorkflowJoinChain
             templates.append(template)
     except strict_workflow.WorkflowValidationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    version = base["version"] + 1
-    for path in _record_files(RECIPES_DIR, "workflow_*.json"):
-        try:
-            previous = _read_record(path)
-        except (OSError, ValueError, desktop_vault.DesktopVaultError) as error:
-            logger.exception("Could not read protected workflow version")
-            raise HTTPException(status_code=500, detail="Could not read workflow library") from error
-        if previous.get("type") == "reusable_workflow" and _record_is_owned(previous, user) and previous.get("family_id") == base["family_id"]:
-            version = max(version, previous["version"] + 1)
+    version = _next_workflow_version(base, user)
     new_id = f"workflow_{uuid4().hex}"
     record = {
         "id": new_id, "type": "reusable_workflow", "name": base["name"],
@@ -3462,15 +3575,7 @@ def save_reusable_structural_version(workflow_id: str, spec: ReusableWorkflowStr
         left = strict_workflow.WorkflowTable(columns, [])
         for index, stage in enumerate([template, *(base.get("additional_join_templates") or [])]):
             left = _reusable_workflow_join(left, strict_workflow.WorkflowTable(stage.get("output_columns", stage["expected_columns"]), []), stage, index)[0]
-    version = base["version"] + 1
-    for path in _record_files(RECIPES_DIR, "workflow_*.json"):
-        try:
-            previous = _read_record(path)
-        except (OSError, ValueError, desktop_vault.DesktopVaultError) as error:
-            logger.exception("Could not read protected workflow version")
-            raise HTTPException(status_code=500, detail="Could not read workflow library") from error
-        if previous.get("type") == "reusable_workflow" and _record_is_owned(previous, user) and previous.get("family_id") == base["family_id"]:
-            version = max(version, previous["version"] + 1)
+    version = _next_workflow_version(base, user)
     new_id = f"workflow_{uuid4().hex}"
     record = {
         **base, "id": new_id, "version": version, "status": "draft", "steps": steps,
@@ -3541,15 +3646,7 @@ def save_reusable_quality_version(workflow_id: str, spec: ReusableWorkflowQualit
             sheet_rules.append({"sheet_name": name, "expected_columns": columns, "rules": selected_rules})
     elif len(rules) + sum(len(item["rules"]) for item in sheet_rules) > workflow_quality.MAX_RULES:
         raise HTTPException(status_code=400, detail=f"Choose at most {workflow_quality.MAX_RULES} quality rules in total")
-    version = base["version"] + 1
-    for path in _record_files(RECIPES_DIR, "workflow_*.json"):
-        try:
-            previous = _read_record(path)
-        except (OSError, ValueError, desktop_vault.DesktopVaultError) as error:
-            logger.exception("Could not read protected workflow version")
-            raise HTTPException(status_code=500, detail="Could not read workflow library") from error
-        if previous.get("type") == "reusable_workflow" and _record_is_owned(previous, user) and previous.get("family_id") == base["family_id"]:
-            version = max(version, previous["version"] + 1)
+    version = _next_workflow_version(base, user)
     new_id = f"workflow_{uuid4().hex}"
     record = {**base, "id": new_id, "version": version, "status": "draft",
               "created_at": datetime.now(timezone.utc).isoformat()}
@@ -3740,6 +3837,45 @@ def archive_reusable_workflow(workflow_id: str, spec: ReusableWorkflowArchiveSpe
         raise HTTPException(status_code=409, detail="Workflow version is already in that state")
     _write_record(RECIPES_DIR / f"{workflow_id}.json", record)
     return {"workflow": record}
+
+
+@app.post("/desktop/reusable-workflows/{workflow_id}/delete")
+def delete_reusable_workflow(workflow_id: str, spec: ReusableWorkflowApprovalSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm permanent deletion before continuing")
+    record = _reusable_workflow_record(workflow_id, user)
+    if record.get("status") != "archived":
+        raise HTTPException(status_code=409, detail="Archive this workflow version before deleting it")
+    remaining = []
+    try:
+        for pattern in ("workflowschedule_*.json", "workflowauto_*.json"):
+            for path in _record_files(RECIPES_DIR, pattern):
+                item = _read_record(path)
+                if _record_is_owned(item, user) and item.get("workflow_id") == workflow_id:
+                    raise HTTPException(status_code=409, detail="Remove this version's reminders and automatic schedules before deleting it")
+        for path in _record_files(RECIPES_DIR, "workflow_*.json"):
+            item = _read_record(path)
+            if (item.get("type") == "reusable_workflow" and _record_is_owned(item, user)
+                    and item.get("family_id") == record["family_id"] and item.get("id") != workflow_id):
+                remaining.append((path, item))
+        if not remaining:
+            for path in _record_files(RECIPES_DIR, "workflowcase_*.json"):
+                case = _read_record(path)
+                if (case.get("type") == "reusable_workflow_test_case" and _record_is_owned(case, user)
+                        and case.get("family_id") == record["family_id"]):
+                    raise HTTPException(status_code=409, detail="Delete this workflow family's synthetic test cases before deleting its last version")
+        else:
+            path, survivor = remaining[0]
+            survivor["version_high_water"] = max(
+                survivor.get("version_high_water", 0), record["version"], record.get("version_high_water", 0),
+            )
+            _write_record(path, survivor)
+        _delete_record(RECIPES_DIR / f"{workflow_id}.json")
+    except (OSError, ValueError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not permanently delete workflow version")
+        raise HTTPException(status_code=500, detail="Could not permanently delete workflow version") from error
+    return {"deleted": True}
 
 
 @app.post("/desktop/reusable-workflows/{workflow_id}/review")
@@ -3954,7 +4090,8 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
     if sheet_name is not None and not isinstance(sheet_name, str):
         raise HTTPException(status_code=400, detail="Invalid reviewed worksheet")
     history_path = HISTORY_DIR / f"{run_id}.json"
-    if desktop_vault.exists(history_path):
+    used_path = HISTORY_DIR / f"workflowused_{run_id.removeprefix('workflowrun_')}.json"
+    if desktop_vault.exists(history_path) or desktop_vault.exists(used_path):
         raise HTTPException(status_code=409, detail="This review has already been used")
     record = _reusable_workflow_record(workflow_id, user)
     if record.get("status") != "approved":
@@ -4668,6 +4805,42 @@ def list_reusable_workflow_history(request: Request):
         if record.get("type") == "reusable_workflow_run" and _record_is_owned(record, user):
             records.append(record)
     return {"history": sorted(records, key=lambda item: item["started_at"], reverse=True)}
+
+
+@app.post("/desktop/reusable-workflows/history/{run_id}/delete")
+def delete_reusable_workflow_run(run_id: str, spec: ReusableWorkflowApprovalSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm deletion of the run and its vault output")
+    if not re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    history_path, run = _owned_record(HISTORY_DIR, run_id, user)
+    if run.get("type") != "reusable_workflow_run" or run.get("id") != run_id:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if run.get("status") not in {"completed", "failed", "blocked"}:
+        raise HTTPException(status_code=409, detail="Started or interrupted runs cannot be deleted")
+    bundle = OUTPUTS_DIR / f"{run_id}.branchpack"
+    if run["status"] == "failed" and desktop_vault.exists(bundle):
+        raise HTTPException(status_code=409, detail="Review and remove the incomplete run bundle before deleting this history")
+    paths = [OUTPUTS_DIR / f"{run_id}{suffix}" for suffix in (".csv", ".xlsx", ".branchpack")]
+    output_path = run.get("output_path")
+    if output_path is not None and (not isinstance(output_path, str) or Path(output_path) not in paths[:2]):
+        raise HTTPException(status_code=409, detail="The run has an unexpected output path; deletion was not started")
+    targets = paths + [path.with_name(path.name + ".meta.json") for path in paths]
+    used_path = HISTORY_DIR / f"workflowused_{run_id.removeprefix('workflowrun_')}.json"
+    if any(path.is_symlink() or desktop_vault.encrypted_path(path).is_symlink()
+           for path in [history_path, used_path, *targets]):
+        raise HTTPException(status_code=409, detail="Run files are redirected; deletion was not started")
+    try:
+        if not desktop_vault.exists(used_path):
+            _write_record(used_path, {"type": "used_workflow_review"})
+        for path in targets:
+            desktop_vault.delete(path)
+        desktop_vault.delete(history_path)
+    except (OSError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not delete workflow run and output")
+        raise HTTPException(status_code=500, detail="Deletion was incomplete; some output files may have been removed. Retry deletion.") from error
+    return {"deleted": True}
 
 
 @app.post("/recipes")

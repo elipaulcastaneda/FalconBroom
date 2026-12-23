@@ -25,6 +25,75 @@ def workbook_bytes(formula=False):
     return stream.getvalue()
 
 
+def excel_metadata_workbook(raw):
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as source, zipfile.ZipFile(output, "w") as target:
+        for item in source.infolist():
+            contents = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                contents = contents.replace(
+                    b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+                    b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+                    b' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+                    b' xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"'
+                    b' xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"'
+                    b' xmlns:xr2="http://schemas.microsoft.com/office/spreadsheetml/2015/revision2"'
+                    b' xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"'
+                    b' mc:Ignorable="x14ac xr xr2 xr3"'
+                    b' xr:uid="{7E49C11F-2685-4C13-839A-7C2BFD374CE1}">',
+                )
+                contents = contents.replace(b'<sheetFormatPr ', b'<sheetFormatPr x14ac:dyDescent="0.35" ', 1)
+                contents = contents.replace(b'<row r="2"', b'<row x14ac:dyDescent="0.35" r="2"', 1)
+            target.writestr(item, contents)
+    return output.getvalue()
+
+
+def test_excel_compatibility_metadata_survives_workbook_edits():
+    raw = excel_metadata_workbook(workbook_bytes())
+    assert strict_workbook.list_sheets(raw) == ["Customers"]
+    original = strict_workbook.read_xlsx(raw)
+    output, _ = strict_workflow.apply_steps(original, [
+        {"action": "normalize", "column": "name", "params": {"case": "upper"}},
+    ])
+    result = strict_workbook.write_xlsx(raw, original, output)
+    assert strict_workbook.read_xlsx(result).rows == [["ALICE", "001"]]
+    with zipfile.ZipFile(io.BytesIO(result)) as archive:
+        sheet = archive.read("xl/worksheets/sheet1.xml")
+        namespaces = dict(value for _, value in ElementTree.iterparse(io.BytesIO(sheet), events=("start-ns",)))
+        root = ElementTree.fromstring(sheet)
+        ignorable = root.get("{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable")
+        assert {namespaces[prefix] for prefix in ignorable.split()} == {
+            "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac",
+            "http://schemas.microsoft.com/office/spreadsheetml/2014/revision",
+            "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2",
+            "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3",
+        }
+        assert root.get("{http://schemas.microsoft.com/office/spreadsheetml/2014/revision}uid")
+        row = root.find(f".//{{{strict_workbook._MAIN_NS}}}row[@r='2']")
+        assert row.get("{http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac}dyDescent") == "0.35"
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (b'x14ac:dyDescent="0.35"', b'x14ac:unsupported="0.35"'),
+    (b'mc:Ignorable="x14ac xr xr2 xr3"', b'mc:Ignorable="x14ac xr missing"'),
+    (b'mc:Ignorable="x14ac xr xr2 xr3"', b'mc:Ignorable="xr xr2 xr3"'),
+    (b'xmlns:xr3="http://schemas.microsoft.com/office/spreadsheetml/2016/revision3"',
+     b'xmlns:xr3="https://example.invalid/unsupported"'),
+])
+def test_excel_compatibility_rejects_unsupported_attributes_and_namespaces(before, after):
+    raw = excel_metadata_workbook(workbook_bytes())
+    result = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(raw)) as source, zipfile.ZipFile(result, "w") as target:
+        for item in source.infolist():
+            contents = source.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                assert before in contents
+                contents = contents.replace(before, after, 1)
+            target.writestr(item, contents)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="unsupported"):
+        strict_workbook.read_xlsx(result.getvalue())
+
+
 def test_workbook_text_changes_preserve_styles_sheet_and_original():
     raw = workbook_bytes()
     original = strict_workbook.read_xlsx(raw)

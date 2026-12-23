@@ -34,6 +34,14 @@ _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 _CONTENT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_MC_IGNORABLE = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
+_EXCEL_DESCENT_NS = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"
+_EXCEL_REVISION_NS = "http://schemas.microsoft.com/office/spreadsheetml/2014/revision"
+_EXCEL_IGNORABLE_NAMESPACES = {
+    _EXCEL_DESCENT_NS, _EXCEL_REVISION_NS,
+    "http://schemas.microsoft.com/office/spreadsheetml/2015/revision2",
+    "http://schemas.microsoft.com/office/spreadsheetml/2016/revision3",
+}
 _SAFE_FORMULA_FUNCTIONS = {
     "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA", "IF", "IFERROR",
     "AND", "OR", "NOT", "ABS", "ROUND", "ROUNDUP", "ROUNDDOWN",
@@ -284,6 +292,23 @@ def _table_ranges(archive, paths):
     return result
 
 
+def _sheet_ignorable_namespaces(data, sheet):
+    value = sheet.get(_MC_IGNORABLE)
+    if value is None:
+        return []
+    prefixes = {}
+    for event, item in ElementTree.iterparse(io.BytesIO(data), events=("start-ns", "start")):
+        if event == "start":
+            break
+        prefix, namespace = item
+        prefixes[prefix] = namespace
+    names = value.split()
+    if (not names or len(names) != len(set(names))
+            or any(prefixes.get(name) not in _EXCEL_IGNORABLE_NAMESPACES for name in names)):
+        raise WorkflowValidationError("This worksheet contains unsupported compatibility settings.")
+    return [prefixes[name] for name in names]
+
+
 def _read_book(data: bytes):
     if len(data) > _MAX_BYTES:
         raise WorkflowValidationError("The workbook exceeds the supported size.")
@@ -311,12 +336,20 @@ def _read_book(data: bytes):
             if {name for name in names if re.fullmatch(r"xl/worksheets/sheet[1-9][0-9]*\.xml", name)} != set(paths.values()):
                 raise WorkflowValidationError("This workbook has unreferenced worksheets.")
             for path in paths.values():
-                sheet = ElementTree.fromstring(archive.read(path))
+                content = archive.read(path)
+                sheet = ElementTree.fromstring(content)
+                ignorable = _sheet_ignorable_namespaces(content, sheet)
                 for element in sheet.iter():
                     if not element.tag.startswith(f"{{{_MAIN_NS}}}") or element.tag.split("}", 1)[1] not in _SHEET_ELEMENTS:
                         raise WorkflowValidationError("This worksheet contains unsupported features.")
                     if any(key.startswith("{") and not key.startswith("{http://www.w3.org/XML/1998/namespace}")
                            and not (element.tag == f"{{{_MAIN_NS}}}tablePart" and key == f"{{{_REL_NS}}}id")
+                           and not (element is sheet and key == _MC_IGNORABLE)
+                           and not (element is sheet and key == f"{{{_EXCEL_REVISION_NS}}}uid"
+                                    and _EXCEL_REVISION_NS in ignorable)
+                           and not (element.tag in {f"{{{_MAIN_NS}}}row", f"{{{_MAIN_NS}}}sheetFormatPr"}
+                                    and key == f"{{{_EXCEL_DESCENT_NS}}}dyDescent"
+                                    and _EXCEL_DESCENT_NS in ignorable)
                            for key in element.attrib):
                         raise WorkflowValidationError("This worksheet contains unsupported attributes.")
                 merged = set()
@@ -629,11 +662,14 @@ def write_xlsx(data: bytes, original: WorkflowTable, output: WorkflowTable, shee
         deleted_column_set = set(deleted_columns)
         rewritten = {}
         sheet_roots = {}
+        sheet_ignorable = {}
         expansion_bound = sum(member.file_size for member in source.infolist())
         for current_sheet, path in paths.items():
             if path != sheet_path and shared is None and not has_formulas:
                 continue
-            sheet = ElementTree.fromstring(source.read(path))
+            content = source.read(path)
+            sheet = ElementTree.fromstring(content)
+            sheet_ignorable[current_sheet] = _sheet_ignorable_namespaces(content, sheet)
             selected_structural = structural and path == sheet_path
             if path == sheet_path and (structural or edits) and sheet.find(f"{{{_MAIN_NS}}}mergeCells") is not None:
                 raise WorkflowValidationError("Structural edits are not supported on a worksheet with merged cells.")
@@ -755,6 +791,13 @@ def write_xlsx(data: bytes, original: WorkflowTable, output: WorkflowTable, shee
         if has_formulas:
             calculate_caches(sheet_roots)
         for name, sheet in sheet_roots.items():
+            if sheet_ignorable[name]:
+                prefixes = []
+                for index, namespace in enumerate(sheet_ignorable[name]):
+                    prefix = f"fbcompat{index}"
+                    sheet.set(f"xmlns:{prefix}", namespace)
+                    prefixes.append(prefix)
+                sheet.set(_MC_IGNORABLE, " ".join(prefixes))
             rewritten[paths[name]] = ElementTree.tostring(sheet, encoding="utf-8", xml_declaration=True)
         if changes:
             raise WorkflowValidationError("The workbook contains unsupported cell references.")

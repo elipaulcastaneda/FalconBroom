@@ -199,7 +199,25 @@ def test_blank_workbook_workflow_preserves_formula_and_sheet_selection(desktop):
     stream = io.BytesIO()
     book.save(stream)
     book.close()
-    source, normalized = upload("a", "book.xlsx", stream.getvalue())
+    excel_workbook = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(stream.getvalue())) as original, zipfile.ZipFile(excel_workbook, "w") as modified:
+        for item in original.infolist():
+            contents = original.read(item.filename)
+            if item.filename == "xl/worksheets/sheet1.xml":
+                before = b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                assert before in contents
+                contents = contents.replace(
+                    before,
+                    b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+                    b' xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+                    b' xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac"'
+                    b' xmlns:xr="http://schemas.microsoft.com/office/spreadsheetml/2014/revision"'
+                    b' mc:Ignorable="x14ac xr" xr:uid="{7E49C11F-2685-4C13-839A-7C2BFD374CE1}">',
+                    1,
+                )
+                contents = contents.replace(b'<row r="2"', b'<row x14ac:dyDescent="0.35" r="2"', 1)
+            modified.writestr(item, contents)
+    source, normalized = upload("a", "book.xlsx", excel_workbook.getvalue())
     with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
         desktop_vault.write_encrypted_bytes(Path(normalized).with_suffix(".json"), json.dumps({
             "source_path": source, "source_kind": "xlsx",
@@ -504,6 +522,145 @@ def test_review_and_run_are_owned_encrypted_and_single_use(desktop):
     assert client.get("/download", headers=headers("b"), params={"path": str(output)}).status_code == 404
 
 
+@pytest.mark.parametrize("kind", ["csv", "xlsx", "branch"])
+def test_delete_run_removes_only_its_output_and_prevents_replay(desktop, kind):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    saved = client.post("/desktop/reusable-workflows", headers=headers("a"), json={
+        "name": "Blank", "source_path": normalized, "steps": [],
+    })
+    assert saved.status_code == 200, saved.text
+    endpoint = f"/desktop/reusable-workflows/{saved.json()['workflow']['id']}"
+    assert client.post(f"{endpoint}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    if kind == "xlsx":
+        book = Workbook()
+        book.active.append(["name", "id"])
+        book.active.append(["Alice", "001"])
+        data = io.BytesIO()
+        book.save(data)
+        source, _ = upload("a", "input.xlsx", data.getvalue())
+    if kind == "branch":
+        graph = {"nodes": [], "outputs": [{"name": "all", "node": "main", "rules": []}]}
+        branch = client.post(f"{endpoint}/save-branch-version", headers=headers("a"), json={"graph": graph})
+        assert branch.status_code == 200, branch.text
+        endpoint = f"/desktop/reusable-workflows/{branch.json()['workflow']['id']}"
+        assert client.post(f"{endpoint}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    runs = []
+    for _ in range(2):
+        review = client.post(f"{endpoint}/review", headers=headers("a"), json={"source_path": source})
+        assert review.status_code == 200, review.text
+        token = review.json()["review_token"]
+        response = client.post(f"{endpoint}/run", headers=headers("a"), json={"review_token": token, "confirm": True})
+        assert response.status_code == 200, response.text
+        runs.append((response.json()["run"], token))
+    run, token = runs[0]
+    delete_url = f"/desktop/reusable-workflows/history/{run['id']}/delete"
+    assert client.post(delete_url, headers=headers("a"), json={"confirm": False}).status_code == 400
+    assert client.post(delete_url, headers=headers("b"), json={"confirm": True}).status_code == 404
+    assert client.post(delete_url, headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert client.post(f"{endpoint}/run", headers=headers("a"), json={"review_token": token, "confirm": True}).status_code == 409
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    assert [item["id"] for item in history] == [runs[1][0]["id"]]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        suffix = ".branchpack" if kind == "branch" else f".{kind}"
+        path = main.OUTPUTS_DIR / f"{run['id']}{suffix}"
+        assert not desktop_vault.exists(path)
+        assert not desktop_vault.exists(path.with_name(path.name + ".meta.json"))
+        assert desktop_vault.exists(main.OUTPUTS_DIR / f"{runs[1][0]['id']}{suffix}")
+        assert desktop_vault.exists(main.HISTORY_DIR / f"workflowused_{run['id'].removeprefix('workflowrun_')}.json")
+    if kind == "branch":
+        assert client.get(f"/desktop/reusable-workflows/history/{run['id']}/outputs/all", headers=headers("a")).status_code == 404
+    else:
+        assert client.get("/download", headers=headers("a"), params={"path": run["output_path"]}).status_code == 404
+
+
+def test_delete_run_blocks_interrupted_and_incomplete_bundle(desktop):
+    client, headers, _ = desktop
+    run_id = f"workflowrun_{uuid4().hex}"
+    url = f"/desktop/reusable-workflows/history/{run_id}/delete"
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        path = main.HISTORY_DIR / f"{run_id}.json"
+        bundle = main.OUTPUTS_DIR / f"{run_id}.branchpack"
+        run = {"id": run_id, "type": "reusable_workflow_run", "status": "running",
+               "owner": {"user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}
+        main._write_record(path, run)
+        desktop_vault.write_encrypted_bytes(bundle, b"incomplete")
+    assert client.post(url, headers=headers("a"), json={"confirm": True}).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        run["status"] = "failed"
+        main._write_record(path, run)
+    assert client.post(url, headers=headers("a"), json={"confirm": True}).status_code == 409
+    candidates = client.post("/desktop/reusable-workflows/cleanup/inspect", headers=headers("a")).json()["candidates"]
+    assert any(item["id"] == run_id for item in candidates)
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert desktop_vault.exists(path) and desktop_vault.exists(bundle)
+    item = next(item for item in candidates if item["id"] == run_id)
+    removed = client.post("/desktop/reusable-workflows/cleanup/remove", headers=headers("a"), json={
+        "cleanup_id": run_id, "folder_identity": item["folder_identity"], "file_identity": item["file_identity"], "confirm": True,
+    })
+    assert removed.status_code == 200, removed.text
+    assert client.post(url, headers=headers("a"), json={"confirm": True}).status_code == 200
+
+
+def test_delete_blocked_run_preserves_schedule_and_delivery_cleanup(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    schedule_response = client.post("/desktop/reusable-workflows/automatic-schedules", headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "vault", "path": source}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "confirm": True,
+    })
+    assert schedule_response.status_code == 200, schedule_response.text
+    schedule_id = schedule_response.json()["schedule"]["id"]
+    run_id = f"workflowrun_{uuid4().hex}"
+    cleanup_id = f"workflowcleanup_{uuid4().hex}"
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        run_path = main.HISTORY_DIR / f"{run_id}.json"
+        schedule_path = main.RECIPES_DIR / f"{schedule_id}.json"
+        schedule = main._read_record(schedule_path)
+        schedule["last_result"] = {"status": "blocked", "run_id": run_id}
+        main._write_record(schedule_path, schedule)
+        cleanup_path = main.HISTORY_DIR / f"{cleanup_id}.json"
+        cleanup = {"id": cleanup_id, "type": "workflow_delivery_cleanup"}
+        main._write_record(cleanup_path, cleanup)
+        main._write_record(run_path, {"id": run_id, "type": "reusable_workflow_run", "status": "blocked",
+                                    "owner": {"user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}})
+    response = client.post(f"/desktop/reusable-workflows/history/{run_id}/delete", headers=headers("a"), json={"confirm": True})
+    assert response.status_code == 200, response.text
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert main._read_record(schedule_path) == schedule
+        assert main._read_record(cleanup_path) == cleanup
+
+
+def test_delete_run_can_retry_after_partial_output_removal(desktop, monkeypatch):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = f"/desktop/reusable-workflows/{workflow['id']}"
+    token = client.post(f"{endpoint}/review", headers=headers("a"), json={"source_path": source}).json()["review_token"]
+    run = client.post(f"{endpoint}/run", headers=headers("a"), json={"review_token": token, "confirm": True}).json()["run"]
+    output = Path(run["output_path"])
+    owner = output.with_name(output.name + ".meta.json")
+    delete = desktop_vault.delete
+
+    def fail_owner(path):
+        if path == owner:
+            raise OSError("simulated failure")
+        delete(path)
+
+    monkeypatch.setattr(desktop_vault, "delete", fail_owner)
+    url = f"/desktop/reusable-workflows/history/{run['id']}/delete"
+    response = client.post(url, headers=headers("a"), json={"confirm": True})
+    assert response.status_code == 500 and "incomplete" in response.json()["detail"]
+    assert not desktop_vault.exists(output) and desktop_vault.exists(owner)
+    assert client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"][0]["id"] == run["id"]
+    monkeypatch.setattr(desktop_vault, "delete", delete)
+    assert client.post(url, headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert not desktop_vault.exists(owner)
+    assert client.post(f"{endpoint}/run", headers=headers("a"), json={"review_token": token, "confirm": True}).status_code == 409
+
+
 def test_changed_input_and_unsupported_steps_are_rejected(desktop):
     client, headers, upload = desktop
     source, normalized = upload("a", "source.csv", b"name,id\n Alice ,001\n")
@@ -647,6 +804,89 @@ def test_archived_workflow_blocks_review_and_preserves_prior_version(desktop):
     assert restored.status_code == 200
     assert restored.json()["workflow"]["status"] == "approved"
     assert client.post(f"{endpoint}/review", headers=headers("a"), json={"source_path": source}).status_code == 200
+
+
+def test_delete_archived_workflow_requires_confirmation_and_preserves_history(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    saved = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = f"/desktop/reusable-workflows/{saved['id']}"
+    review = client.post(f"{endpoint}/review", headers=headers("a"), json={"source_path": source}).json()
+    run = client.post(f"{endpoint}/run", headers=headers("a"), json={
+        "review_token": review["review_token"], "confirm": True,
+    }).json()["run"]
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": False}).status_code == 400
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 409
+    assert client.post(f"{endpoint}/archive", headers=headers("a"), json={"archive": True, "confirm": True}).status_code == 200
+    assert client.post(f"{endpoint}/delete", headers=headers("b"), json={"confirm": True}).status_code == 404
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 404
+    assert client.get("/desktop/reusable-workflows", headers=headers("a")).json()["workflows"] == []
+    assert client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"][0]["id"] == run["id"]
+    assert desktop_vault.read_bytes(Path(run["output_path"])) == b"name,id\nalice,001\n"
+    downloaded = client.get("/download", headers=headers("a"), params={"path": run["output_path"]})
+    assert downloaded.status_code == 200 and downloaded.content == b"name,id\nalice,001\n"
+
+
+def test_delete_workflow_requires_removing_schedules_and_last_family_cases(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    saved = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = f"/desktop/reusable-workflows/{saved['id']}"
+    case = client.post(f"{endpoint}/test-cases", headers=headers("a"), json={
+        "name": "Example", "confirm_synthetic": True,
+        "input_file": _case_file("csv", b"name,id\nAlice,001\n"),
+        "expected_file": _case_file("csv", b"name,id\nalice,001\n"),
+    }).json()["test_case"]
+    due = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    reminders = "/desktop/reusable-workflows/schedules"
+    reminder = client.post(reminders, headers=headers("a"), json={
+        "workflow_id": saved["id"], "input_kind": "vault", "input_path": source,
+        "first_due": due, "interval_days": 1,
+    }).json()["schedule"]
+    automatic = "/desktop/reusable-workflows/automatic-schedules"
+    response = client.post(automatic, headers=headers("a"), json={
+        "workflow_id": saved["id"], "inputs": [{"kind": "vault", "path": source}],
+        "first_due": due, "interval_days": 1, "confirm": True,
+    })
+    assert response.status_code == 200, response.text
+    schedule = response.json()["schedule"]
+    assert client.post(f"{endpoint}/archive", headers=headers("a"), json={"archive": True, "confirm": True}).status_code == 200
+    blocked = client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True})
+    assert blocked.status_code == 409 and "schedules" in blocked.json()["detail"]
+    assert client.post(f"{reminders}/{reminder['id']}/remove", headers=headers("a")).status_code == 200
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 409
+    assert client.post(f"{automatic}/{schedule['id']}/remove", headers=headers("a")).status_code == 200
+    blocked = client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True})
+    assert blocked.status_code == 409 and "test cases" in blocked.json()["detail"]
+    assert client.delete(f"{endpoint}/test-cases/{case['id']}", headers=headers("a")).status_code == 200
+    assert client.post(f"{endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 200
+
+
+def test_delete_version_keeps_shared_cases_and_version_numbers_unique(desktop):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = f"/desktop/reusable-workflows/{base['id']}"
+    case = client.post(f"{endpoint}/test-cases", headers=headers("a"), json={
+        "name": "Example", "confirm_synthetic": True,
+        "input_file": _case_file("csv", b"name,id\nAlice,001\n"),
+        "expected_file": _case_file("csv", b"name,id\nalice,001\n"),
+    }).json()["test_case"]
+    response = client.post(f"{endpoint}/save-structural-version", headers=headers("a"), json={
+        "step": {"action": "insert_row", "column": None, "params": {"row": 2}},
+    })
+    assert response.status_code == 200, response.text
+    second = response.json()["workflow"]
+    second_endpoint = f"/desktop/reusable-workflows/{second['id']}"
+    assert second["version"] == 2
+    assert client.post(f"{second_endpoint}/archive", headers=headers("a"), json={"archive": True, "confirm": True}).status_code == 200
+    assert client.post(f"{second_endpoint}/delete", headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert client.get(f"{endpoint}/test-cases", headers=headers("a")).json()["test_cases"][0]["id"] == case["id"]
+    third = client.post(f"{endpoint}/save-structural-version", headers=headers("a"), json={
+        "step": {"action": "insert_row", "column": None, "params": {"row": 2}},
+    })
+    assert third.status_code == 200 and third.json()["workflow"]["version"] == 3
 
 
 def test_expired_review_cannot_run(desktop):

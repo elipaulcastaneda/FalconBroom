@@ -191,7 +191,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     }
   }
 
-  return <section className="card">
+  return <section className="card" id="workflow-automatic">
     <h2>Automatic workflow schedules</h2>
     <p>Optional: an approved version runs only while this desktop app is open, you are signed in and online account verification succeeds. Missed times run once when available. A run already started may finish after sign-out. The saved version and selected column mappings do not change automatically.</p>
     <p>Each selected local file is read by its exact path, not by scanning a folder. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.</p>

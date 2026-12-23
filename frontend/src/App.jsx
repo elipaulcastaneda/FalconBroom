@@ -332,6 +332,8 @@ export default function App() {
   const [reusableWorkflowName, setReusableWorkflowName] = useState("")
   const [reusableWorkflowSheet, setReusableWorkflowSheet] = useState("")
   const [sourceInspection, setSourceInspection] = useState(null)
+  const [sourceSheets, setSourceSheets] = useState([])
+  const [sourceSheetName, setSourceSheetName] = useState("")
   const [showAsTable, setShowAsTable] = useState(true)
   const [diagnostics, setDiagnostics] = useState(null)
   const [plainLanguageSuggestions, setPlainLanguageSuggestions] = useState(null)
@@ -1347,12 +1349,14 @@ export default function App() {
     )
   }
 
-  async function doInspectSource(nextPath, nextOffset = 0) {
+  async function doInspectSource(nextPath, nextOffset = 0, nextSheetName = sourceSheetName) {
     try {
+      const requestBody = { path: nextPath, offset: nextOffset, limit: INSPECT_PAGE_SIZE }
+      if (nextSheetName) requestBody.sheet_name = nextSheetName
       const res = await authFetch(`${BACKEND}/inspect`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path: nextPath, offset: nextOffset, limit: INSPECT_PAGE_SIZE }),
+        body: JSON.stringify(requestBody),
       })
       if (!res.ok) {
         const text = await res.text()
@@ -1361,7 +1365,12 @@ export default function App() {
         return
       }
       const j = await res.json()
-      const sanitized = sanitizeInspection(j.inspection)
+      const sheets = Array.isArray(j.sheets) ? j.sheets : []
+      const sanitized = j.inspection
+        ? (sheets.length ? j.inspection : sanitizeInspection(j.inspection))
+        : null
+      setSourceSheets(sheets)
+      setSourceSheetName(j.sheet_name || "")
       setSourceInspection(sanitized)
       setDiagnostics(sanitized?.diagnostics || null)
       // build a lightweight profile from the reconstructed inspection so
@@ -1407,6 +1416,13 @@ export default function App() {
       console.error('Inspect request failed', err)
       addToast('Inspect request failed: ' + (err.message || String(err)), 'error', 6000)
     }
+  }
+
+  function chooseSourceWorksheet(sheetName) {
+    setSourceSheetName(sheetName)
+    setSourceInspection(null)
+    setDiagnostics(null)
+    if (path) doInspectSource(path, 0, sheetName || null)
   }
 
   async function loadPlainSuggestions(nextPath) {
@@ -2220,6 +2236,10 @@ export default function App() {
   async function uploadSelectedFile(file) {
     if (!file) return
     setSelectedSuggestionSteps([])
+    setSourceSheets([])
+    setSourceSheetName("")
+    setSourceInspection(null)
+    setDiagnostics(null)
 
     const upload = uploadRequest(file, isDesktop && !window.__FALCONBROOM_REMOTE_ACTIVE)
     const res = await authFetch(`${BACKEND}${upload.path}`, upload.options)
@@ -2255,10 +2275,11 @@ export default function App() {
 
     // If the upload response included immediate metadata, use it to populate UI
     try {
-      if (payload.profile) {
+      const isXlsx = payload.source_kind === "xlsx" || /\.xlsx$/i.test(file.name)
+      if (payload.profile && !isXlsx) {
         setProfile(payload.profile)
       }
-      if (payload.inspect_preview) {
+      if (payload.inspect_preview && !isXlsx) {
         const sanitized = sanitizeInspection(payload.inspect_preview)
         setSourceInspection(sanitized)
         setDiagnostics(sanitized?.diagnostics || null)
@@ -2269,6 +2290,10 @@ export default function App() {
       if (payload.plain_language_suggestions) {
         // store suggestions for user to apply explicitly via the "Use" button
         setPlainLanguageSuggestions(payload.plain_language_suggestions)
+      }
+      if (isXlsx) {
+        await doInspectSource(payload.path, 0, null)
+        return
       }
       // only fall back to server-side profile/inspect if payload lacked them
       if (!payload.profile && !payload.inspect_preview) {
@@ -2736,7 +2761,12 @@ export default function App() {
   async function openUploadItem(item, options = {}) {
     // item: {name, path, ...}
     const preserveRecipe = options.preserveRecipe === true
+    const isXlsx = /\.xlsx$/i.test(String(item.name || item.source_name || item.path || ""))
     setSelectedSuggestionSteps([])
+    setSourceSheets([])
+    setSourceSheetName("")
+    setSourceInspection(null)
+    setDiagnostics(null)
     const sameFileWorkspace = path === item.path
     const draft = sameFileWorkspace
       ? { instruction, recipeText }
@@ -2757,6 +2787,12 @@ export default function App() {
     if (!preserveRecipe) setShowRecipeJson(false)
     setInspectionLoading(true)
     setInspectingPath(item.path)
+    if (isXlsx) {
+      await doInspectSource(item.path, 0, null)
+      setInspectionLoading(false)
+      setInspectingPath(null)
+      return
+    }
     // look for an existing inspection saved for this path
     try {
       const res = await authFetch(`${BACKEND}/inspections`)
@@ -2810,7 +2846,7 @@ export default function App() {
 
     // no saved inspection found — call POST /inspect to generate one
     try {
-      await doInspectSource(item.path, 0)
+      await doInspectSource(item.path, 0, null)
       setInspectionLoading(false)
       setInspectingPath(null)
     } catch (e) {
@@ -2824,7 +2860,7 @@ export default function App() {
     setInspectionLoading(true)
     setInspectingPath(item.path)
     try {
-      await doInspectSource(item.path, 0)
+      await doInspectSource(item.path, 0, null)
       addToast('Refreshed inspection for ' + item.name, 'success')
     } catch (e) {
       addToast('Refresh failed: ' + (e.message || e), 'error')
@@ -4070,7 +4106,13 @@ export default function App() {
           >
             <BetaDataNotice />
             <label>Local file path</label>
-            <input value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:/data/customers.csv" />
+            <input value={path} onChange={(e) => {
+              setPath(e.target.value)
+              setSourceSheets([])
+              setSourceSheetName("")
+              setSourceInspection(null)
+              setDiagnostics(null)
+            }} placeholder="C:/data/customers.csv" />
             <input
               ref={uploadInputRef}
               type="file"
@@ -4095,6 +4137,14 @@ export default function App() {
                   </div>
                 ) : null}
               </div>
+
+              {sourceSheets.length > 0 && <label>Worksheet preview
+                <select value={sourceSheetName} onChange={(event) => chooseSourceWorksheet(event.target.value)}>
+                  <option value="">Select a worksheet</option>
+                  {sourceSheets.map((sheet) => <option key={sheet} value={sheet}>{sheet}</option>)}
+                </select>
+              </label>}
+              {sourceSheets.length > 0 && !sourceInspection && <p>Select a worksheet to preview its rows and columns.</p>}
 
               {sourceInspection ? (
                 <>
@@ -5646,6 +5696,13 @@ export default function App() {
 
               <div style={{marginTop:12}}>
                 <label>Plain-English instruction</label>
+                {sourceSheets.length > 0 && <label>Worksheet preview
+                  <select value={sourceSheetName} onChange={(event) => chooseSourceWorksheet(event.target.value)}>
+                    <option value="">Select a worksheet</option>
+                    {sourceSheets.map((sheet) => <option key={sheet} value={sheet}>{sheet}</option>)}
+                  </select>
+                </label>}
+                {sourceSheets.length > 0 && !sourceInspection && <p>Select a worksheet to preview its rows and columns.</p>}
                 {sourceInspection ? (
                   <div style={{marginTop:8, marginBottom:8}}>
                     <div style={{fontSize:'0.9rem',color:'var(--muted)',marginBottom:6}}>

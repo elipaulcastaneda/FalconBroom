@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { BACKEND } from '../config'
 import { uploadRequest } from '../uploadRequest.mjs'
 import WorkflowTestCases from './WorkflowTestCases'
@@ -227,6 +227,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const [confirmation, setConfirmation] = useState('')
   const [approveChecked, setApproveChecked] = useState(false)
   const [archiveChecked, setArchiveChecked] = useState(false)
+  const [showArchived, setShowArchived] = useState(false)
+  const [deleteChecked, setDeleteChecked] = useState(false)
   const [comparePrevious, setComparePrevious] = useState('')
   const [compareCurrent, setCompareCurrent] = useState('')
   const [compareOutput, setCompareOutput] = useState('')
@@ -805,6 +807,55 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       setUploadedPath('')
       setArchiveChecked(false)
       await refresh()
+      if (workflow.status !== 'archived' && !showArchived) setSelected('')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function deleteArchivedVersion() {
+    if (!window.confirm(`Permanently delete ${workflow.name}, version ${workflow.version}? This cannot be undone. Run history and outputs are retained.`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(selected)}/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      })
+      setSelected('')
+      setReview(null)
+      setUploadedPath('')
+      setDeleteChecked(false)
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function deleteRun(run) {
+    if (!window.confirm(`Permanently delete this ${run.workflow_name} run and its vault output? This cannot be undone. It will no longer be available for downloads or comparisons and may change future comparison baselines. Schedule results and other runs may still refer to it. Downloads, delivered files, backups and filesystem remnants are not erased.`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      })
+      if (comparePrevious === run.id || compareCurrent === run.id) {
+        if (comparePrevious === run.id) setComparePrevious('')
+        if (compareCurrent === run.id) setCompareCurrent('')
+        setCompareOutput('')
+        setCompareKey('')
+        setCompareColumns([])
+        setValueComparison(null)
+      }
+      setHistory(current => current.filter(item => item.id !== run.id))
     } catch (err) {
       setError(err.message)
     } finally {
@@ -981,6 +1032,11 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
     }
   }
 
+  const reviewHeadingRef = useRef(null)
+  useEffect(() => {
+    if (review) reviewHeadingRef.current?.focus()
+  }, [review])
+
   const workflow = workflows.find(item => item.id === selected)
   useEffect(() => {
     setGraphText(JSON.stringify(workflow?.branch_graph || { nodes: [], outputs: [{ name: 'result', node: 'result', rules: [] }] }, null, 2))
@@ -991,15 +1047,42 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const joinsReady = joinPath && leftKey && rightKey && (joinInputWorkflow || joinColumns.includes(rightKey)) &&
     additionalJoins.every(stage => stage.path && stage.leftKey && stage.rightKey && (stage.inputWorkflow || stage.columns.includes(stage.rightKey)))
   const pendingInputWorkflows = !joinsLocked && (joinInputWorkflow || additionalJoins.some(stage => stage.inputWorkflow))
-  return <div className="tab-stack tab-panel">
-    <section className="card">
+  return <div className="tab-stack tab-panel workflow-page">
+    <nav className="workflow-nav" aria-label="Workflow sections">
+      <a href="#workflow-run">Run</a>
+      <a href="#workflow-review">Review</a>
+      <a href="#workflow-history">History &amp; export</a>
+      <a href="#workflow-reminders">Reminders</a>
+      <a href="#workflow-automatic">Automatic schedules</a>
+    </nav>
+    <section className="card workflow-run" id="workflow-run">
       <div className="card-header">
         <span className="eyebrow">Workflows</span>
         <h2>Run a saved workflow</h2>
-        <p>Save a workflow from Source, then select a CSV, TSV, XLSX, JSON or Parquet file to review and run it.</p>
+        <p>Choose an approved workflow, upload and match your file, then review the results before running.</p>
       </div>
-      <p>Beta: use synthetic or non-sensitive data. CSV, TSV, flat JSON and supported Parquet inputs use text values and produce CSV output. XLSX supports selected sheets with typed cells, plain shared strings and ordinary formulas; rich text, special formulas and advanced features are rejected. Structural edits affect the selected sheet and reject frozen panes and custom column formatting when columns move. References across sheets are updated only for a supported subset; unsafe formulas or references to deleted cells are rejected.</p>
-      <p>XLSX output retains workbook metadata; review it before sharing.</p>
+      <ol className="workflow-steps" aria-label="Steps to run a workflow">
+        <li><span>1</span> Choose a workflow</li>
+        <li><span>2</span> Upload and match</li>
+        <li><span>3</span> Review and run</li>
+        <li><span>4</span> Find your output</li>
+      </ol>
+      <details className="workflow-details">
+        <summary>Supported files and workbook limitations</summary>
+        <p>Beta: use synthetic or non-sensitive data. CSV, TSV, flat JSON and supported Parquet inputs use text values and produce CSV output. XLSX supports selected sheets with typed cells, plain shared strings and ordinary formulas; rich text, special formulas and advanced features are rejected. Structural edits affect the selected sheet and reject frozen panes and custom column formatting when columns move. References across sheets are updated only for a supported subset; unsafe formulas or references to deleted cells are rejected.</p>
+        <p>XLSX output retains workbook metadata; review it before sharing.</p>
+      </details>
+      <h3>1. Choose a workflow</h3>
+      <label><input type="checkbox" checked={showArchived} disabled={busy} onChange={event => {
+        const show = event.target.checked
+        setShowArchived(show)
+        if (!show && workflow?.status === 'archived') {
+          setSelected('')
+          setReview(null)
+          setUploadedPath('')
+          setDeleteChecked(false)
+        }
+      }} /> Show archived versions</label>
       <label htmlFor="reusable-workflow">Workflow</label>
       <select id="reusable-workflow" value={selected} disabled={busy} onChange={event => {
         setSelected(event.target.value)
@@ -1018,13 +1101,22 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         setScheduleHint('')
         setApproveChecked(false)
         setArchiveChecked(false)
+        setDeleteChecked(false)
       }}>
         <option value="">Select a workflow</option>
-        {workflows.map(item => <option key={item.id} value={item.id}>{item.name} (version {item.version}, {item.status})</option>)}
+        {workflows.filter(item => showArchived || item.status !== 'archived').map(item => <option key={item.id} value={item.id}>{item.name} (version {item.version}, {item.status})</option>)}
       </select>
       {!workflows.length && <p>No workflows yet. In Source, save a blank workflow from an uploaded file or save a supported recipe as a workflow.</p>}
-      {workflow && <div>
-        <WorkflowTestCases key={workflow.id} workflow={workflow} request={request} jsonRequest={jsonRequest} />
+      {workflow && <div className="workflow-version">
+        <div className="workflow-version-heading">
+          <strong>{workflow.name} · version {workflow.version}</strong>
+          <span className={`workflow-status workflow-status-${workflow.status}`}>{workflow.status}</span>
+        </div>
+        {workflow.status === 'draft' && <p className="workflow-guidance">This version is a draft and cannot run yet. Inspect its steps and, when ready, confirm approval below.</p>}
+        {workflow.status === 'archived' && <p className="workflow-guidance">This version is archived. Restore it below before running it.</p>}
+        {workflow.status === 'approved' && <p className="workflow-guidance">This version is approved. Upload a file below, or inspect its configuration and create a new draft.</p>}
+        <details className="workflow-details workflow-editor">
+          <summary>Inspect steps, joins, branches and editing options</summary>
         {workflow.branch_graph && <p>Named CSV outputs: {workflow.branch_graph.outputs.map(output => output.name).join(', ')}.</p>}
         {workflow.status === 'approved' && <details>
           <summary>Configure branches and named outputs</summary>
@@ -1212,16 +1304,33 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <button disabled={busy} onClick={addQualityRule}>Add rule</button>
           <button disabled={busy} onClick={saveQualityVersion}>Save rules as a new draft version</button>
         </details>}
-        <div>
+        </details>
+        <div className="workflow-tests">
+          <WorkflowTestCases key={workflow.id} workflow={workflow} request={request} jsonRequest={jsonRequest} />
+        </div>
+        <details className="workflow-details">
+          <summary>Archive or restore this version</summary>
           <label><input type="checkbox" checked={archiveChecked} onChange={event => setArchiveChecked(event.target.checked)} /> Confirm {workflow.status === 'archived' ? 'restoring' : 'archiving'} this version.</label>
           <button disabled={busy || !archiveChecked} onClick={toggleArchive}>{workflow.status === 'archived' ? 'Restore this version' : 'Archive this version'}</button>
-        </div>
+          {workflow.status === 'archived' && <div>
+            <p>Permanently delete this version only. Run history, outputs, uploads, other versions and saved join snapshots remain. Remove its reminders and automatic schedules first; delete shared synthetic test cases first if this is the last version. Copies and backups are not removed.</p>
+            <label><input type="checkbox" checked={deleteChecked} disabled={busy} onChange={event => setDeleteChecked(event.target.checked)} /> I understand this version will be permanently deleted.</label>
+            <button disabled={busy || !deleteChecked} onClick={deleteArchivedVersion}>Permanently delete this version</button>
+          </div>}
+        </details>
         <p>New versions use the current recipe and source from the Source tab. Older versions remain unchanged.</p>
-        {workflow.status === 'draft' && <div>
+        {workflow.status === 'draft' && <div className="workflow-approval">
+          <h3>Approve this draft</h3>
+          <p>Open the inspection options above to review this version before approving it. Approval enables the version for runs.</p>
           <label><input type="checkbox" checked={approveChecked} onChange={event => setApproveChecked(event.target.checked)} /> I reviewed the steps and want to approve this version.</label>
           <button disabled={busy || !approveChecked} onClick={approveVersion}>Approve workflow version</button>
         </div>}
       </div>}
+      <h3>2. Upload and match your data</h3>
+      {!selected && <p className="workflow-guidance">Select a workflow above to begin.</p>}
+      {workflow?.status === 'draft' && <p className="workflow-guidance">Select an approved version or approve this draft before uploading a file for a run.</p>}
+      {workflow?.status === 'archived' && <p className="workflow-guidance">Select an approved version or restore this version before uploading a file for a run.</p>}
+      {workflow?.status === 'approved' && !file && <p className="workflow-guidance">Choose a file, then select Upload and match columns.</p>}
       <label htmlFor="reusable-file">New data file</label>
       {scheduleHint && <p role="status">{scheduleHint}</p>}
       <input id="reusable-file" type="file" accept=".csv,.tsv,.xlsx,.json,.parquet" disabled={busy} onChange={event => {
@@ -1256,6 +1365,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           {sheets.map(sheet => <option key={sheet} value={sheet}>{sheet}</option>)}
         </select>
       </label>}
+      {uploadedPath && sheets.length > 0 && !sheetName && <p className="workflow-guidance">Select a worksheet to load its columns.</p>}
       {uploadedPath && inputColumns.length > 0 && workflow && <div>
         <h3>Match columns</h3>
         <p>Match each workflow column to a column in your file. Output column names use the workflow names.</p>
@@ -1312,7 +1422,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           setJoinEnabled(event.target.checked)
           setReview(null)
         }} /> Join another file after cleaning</label>
-        {joinEnabled && <div>
+        {joinEnabled && <div className="workflow-join">
+          <h4>Join inputs</h4>
           <p>{workflow.join_template ? 'These joins are saved in the approved workflow version. Upload every additional input for each run.' : 'These joins apply to this run unless saved as a new version.'} Inputs can be CSV, TSV, JSON, Parquet or a supported XLSX sheet; the output is CSV and does not retain workbook formatting or formulas. JSON must be an array of flat records with the same fields; Parquet must use supported flat types. XLSX join sheets cannot contain formula cells. Numbers, dates and booleans are converted to text. Keys are compared exactly as text; empty left keys never match. Each added file must have unique, non-empty keys. Its columns use right., right2., and subsequent prefixes. Each joined CSV is limited to 20 MiB and 200 columns; total processing is also limited.</p>
           <p>Optionally choose an approved, single-input workflow to clean each added input before joining. Its steps are copied into the new version; they do not update automatically. Input workflows with quality rules, pivots, additional worksheets or joins are not supported. Save and approve the new version before running it.</p>
           {workflow.join_template && <button disabled={busy} onClick={() => {
@@ -1424,64 +1535,16 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           {!joinsLocked && <button disabled={busy || !joinsReady} onClick={saveJoinVersion}>Save joins as a new draft version</button>}
           {pendingInputWorkflows && <p>Save and approve the join version to use the chosen input cleaning steps.</p>}
         </div>}
+        {workflow.expected_columns.some(column => !mapping[column]) && <p className="workflow-guidance">Choose a matching input column for every required workflow column before validation.</p>}
+        {editJoins && <p className="workflow-guidance">Save or cancel join edits before validating this run.</p>}
+        {joinEnabled && !joinsReady && <p className="workflow-guidance">Upload each join input and select its worksheet and join columns as needed before validation.</p>}
         <button className="primary" disabled={busy || editJoins || workflow.expected_columns.some(column => !mapping[column]) || (joinEnabled && (!joinsReady || pendingInputWorkflows))} onClick={prepare}>Validate and review</button>
       </div>}
-      {error && <p role="alert">{error}</p>}
+      {error && <div className="workflow-alert" role="alert"><strong>Action could not be completed</strong><p>{error}</p><p>Check the message and your selections, then try again.</p></div>}
     </section>
-    <section className="card">
-      <h2>Workflow reminders</h2>
-      <p>Reminders appear only while you are signed in and the app is open. They do not scan folders or run workflows; review and confirmation are still required. Missed reminders remain due until acknowledged. Intervals use fixed 24-hour days, so the local time may change with daylight saving time.</p>
-      <p>Select an approved workflow above, then choose a folder to remember or first upload a file to use a protected vault input.</p>
-      <label>Input
-        <select value={scheduleKind} disabled={busy} onChange={event => setScheduleKind(event.target.value)}>
-          <option value="folder">Choose a local folder</option>
-          <option value="vault">Use the uploaded vault file above</option>
-        </select>
-      </label>
-      {scheduleKind === 'folder' ? <div>
-        <button disabled={busy} onClick={async () => {
-          try {
-            const chosen = await window.__TAURI_INTERNALS__.invoke('choose_workflow_folder')
-            if (chosen) setFolder(chosen)
-          } catch (err) { setError(String(err)) }
-        }}>Choose folder</button>
-        {folder && <span> {folder}</span>}
-      </div> : <p>{uploadedPath ? `Selected protected input: ${uploadedPath}` : 'Upload and match a file above first.'}</p>}
-      <label>First reminder
-        <input type="datetime-local" value={firstDue} disabled={busy} onChange={event => setFirstDue(event.target.value)} />
-      </label>
-      <label>Repeat
-        <select value={intervalDays} disabled={busy} onChange={event => setIntervalDays(event.target.value)}>
-          <option value="1">Every day</option>
-          <option value="7">Every 7 days</option>
-          <option value="30">Every 30 days</option>
-        </select>
-      </label>
-      <button disabled={busy || workflow?.status !== 'approved' || !firstDue || !(scheduleKind === 'folder' ? folder : uploadedPath)} onClick={createReminder}>Save reminder</button>
-      {!schedules.length && <p>No reminders yet.</p>}
-      {schedules.map(schedule => <div className="history-item" key={schedule.id}>
-        <div>
-          <strong>{schedule.workflow_name}</strong> · version {schedule.workflow_version}
-          <div>{schedule.input_kind === 'folder' ? 'Folder' : 'Vault input'}: {schedule.input_path}</div>
-          <div>Next reminder: {new Date(schedule.next_due).toLocaleString()} · every {schedule.interval_days} days</div>
-          {new Date(schedule.next_due).getTime() <= Date.now() && <strong>Due for review</strong>}
-        </div>
-        <div className="history-actions">
-          <button disabled={busy} onClick={() => openReminder(schedule)}>Open for review</button>
-          <button disabled={busy || new Date(schedule.next_due).getTime() > Date.now()} onClick={() => changeReminder(schedule, 'acknowledge')}>Acknowledge reminder</button>
-          <button disabled={busy} onClick={() => changeReminder(schedule, 'remove')}>Remove reminder</button>
-        </div>
-      </div>)}
-      <p>Acknowledging skips missed occurrences and sets the next future reminder. It does not mark a run as completed.</p>
-    </section>
-    <AutomaticWorkflowSchedules key={selected || 'none'} workflow={workflow}
-      currentInputs={[{ path: uploadedPath, sheet: sheetName }, { path: joinPath, sheet: joinSheet },
-        ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
-      mapping={mapping} request={request} jsonRequest={jsonRequest}
-      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged}
-      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} />
-    {review && <section className="card">
-      <h3>Review before running</h3>
+    <section className="card workflow-review" id="workflow-review" aria-labelledby="workflow-review-heading">
+      <h2 id="workflow-review-heading" ref={reviewHeadingRef} tabIndex={-1}>3. Review before running</h2>
+      {!review ? <p>After uploading and matching your data, select <strong>Validate and review</strong> above. The review and confirmation button will appear here.</p> : <>
       <p>Checked the {review.input_format === 'xlsx' ? 'workbook' : 'CSV'} structure and matched columns across all {review.input_rows} input rows. Values are treated as text; their accuracy is not automatically checked. {review.output_manifest?.length ? 'Named output counts appear below.' : `The output will have ${review.output_rows} rows.`} The tables show the first five rows only and may not correspond after duplicate removal.</p>
       <p>This review expires after ten minutes. If the file changes, review it again before running.</p>
       {review.output_manifest?.length > 0 && review.input_format === 'xlsx' && <p role="alert">Named outputs are CSV. Workbook sheets, formatting and formulas are not preserved; branch input sheets cannot contain formula cells.</p>}
@@ -1528,11 +1591,14 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       <ol>{review.steps.map((step, index) => <li key={index}>
         {step.branch ? `Branch ${step.branch}: ` : step.sheet_name ? `${step.sheet_name}: ` : step.input_index ? `Input ${step.input_index}: ` : ''}{step.action === 'join' ? `Join: ${step.matched_rows} matched, ${step.unmatched_rows} unmatched; ${step.rows_after} output rows` : `${step.action.replaceAll('_', ' ')}: ${step.rows_before} → ${step.rows_after} rows; ${step.changed} values or rows changed`}
       </li>)}</ol>
-      <button className="primary" disabled={busy || (review.quality_blocked && !acceptFailures)} onClick={run}>Confirm and run</button>
-      <button disabled={busy} onClick={() => setReview(null)}>Cancel</button>
-    </section>}
-    <section className="card">
-      <h2>Workflow run history</h2>
+      <div className="button-row">
+        <button className="primary" disabled={busy || (review.quality_blocked && !acceptFailures)} onClick={run}>Confirm and run</button>
+        <button disabled={busy} onClick={() => setReview(null)}>Cancel</button>
+      </div>
+      </>}
+    </section>
+    <section className="card workflow-history" id="workflow-history">
+      <h2>4. Workflow run history and export</h2>
       <button disabled={busy} onClick={() => refresh().catch(err => setError(err.message))}>Refresh history</button>
       <p>Downloads are not encrypted unless you select encrypted ZIP. Spreadsheet software may interpret CSV values as formulas.</p>
       {error && <p role="alert">{error}</p>}
@@ -1600,7 +1666,11 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           </div>}
         </div>}
       </details>
-      <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} />
+      <div className="workflow-export">
+        <h3>Download options</h3>
+        <p>These options apply to downloads below. Saving a local copy remains unencrypted.</p>
+        <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} />
+      </div>
       {!history.length && <p>No workflow runs yet.</p>}
       {history.map(run => <div className="history-item" key={run.id}>
         <div>
@@ -1637,6 +1707,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             {(run.additional_joins || []).map((stage, index) => <p key={index}>Input {index + 3}: {stage.source_path}{stage.sheet_name ? `, worksheet ${stage.sheet_name}` : ''}. Keys: {stage.left_key} and {stage.right_key}; {stage.join_type} join.</p>)}
           </details>
         </div>
+        <div className="workflow-output-actions">
+        {['completed', 'failed', 'blocked'].includes(run.status) && <button disabled={busy} onClick={() => deleteRun(run)}>Delete run and vault output</button>}
         {run.status === 'completed' && run.output_path && <button disabled={busy} onClick={() => saveLocalOutput(run)}>Save unencrypted copy to a local folder</button>}
         {run.status === 'completed' && run.output_path && (encrypted ? <button onClick={() => encryptedOutput(run.output_path)}>Download encrypted ZIP</button> : <DownloadLink
           request={request}
@@ -1651,7 +1723,60 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             : <DownloadLink request={request} url={`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`}
               label={`Download ${output.name} CSV`} onError={err => setError(err.message)} />}
         </div>)}
+        </div>
       </div>)}
     </section>
+    <section className="card" id="workflow-reminders">
+      <h2>Workflow reminders</h2>
+      <p>Reminders appear only while you are signed in and the app is open. They do not scan folders or run workflows; review and confirmation are still required. Missed reminders remain due until acknowledged. Intervals use fixed 24-hour days, so the local time may change with daylight saving time.</p>
+      <p>Select an approved workflow above, then choose a folder to remember or first upload a file to use a protected vault input.</p>
+      <label>Input
+        <select value={scheduleKind} disabled={busy} onChange={event => setScheduleKind(event.target.value)}>
+          <option value="folder">Choose a local folder</option>
+          <option value="vault">Use the uploaded vault file above</option>
+        </select>
+      </label>
+      {scheduleKind === 'folder' ? <div>
+        <button disabled={busy} onClick={async () => {
+          try {
+            const chosen = await window.__TAURI_INTERNALS__.invoke('choose_workflow_folder')
+            if (chosen) setFolder(chosen)
+          } catch (err) { setError(String(err)) }
+        }}>Choose folder</button>
+        {folder && <span> {folder}</span>}
+      </div> : <p>{uploadedPath ? `Selected protected input: ${uploadedPath}` : 'Upload and match a file above first.'}</p>}
+      <label>First reminder
+        <input type="datetime-local" value={firstDue} disabled={busy} onChange={event => setFirstDue(event.target.value)} />
+      </label>
+      <label>Repeat
+        <select value={intervalDays} disabled={busy} onChange={event => setIntervalDays(event.target.value)}>
+          <option value="1">Every day</option>
+          <option value="7">Every 7 days</option>
+          <option value="30">Every 30 days</option>
+        </select>
+      </label>
+      <button disabled={busy || workflow?.status !== 'approved' || !firstDue || !(scheduleKind === 'folder' ? folder : uploadedPath)} onClick={createReminder}>Save reminder</button>
+      {!schedules.length && <p>No reminders yet.</p>}
+      {schedules.map(schedule => <div className="history-item" key={schedule.id}>
+        <div>
+          <strong>{schedule.workflow_name}</strong> · version {schedule.workflow_version}
+          <div>{schedule.input_kind === 'folder' ? 'Folder' : 'Vault input'}: {schedule.input_path}</div>
+          <div>Next reminder: {new Date(schedule.next_due).toLocaleString()} · every {schedule.interval_days} days</div>
+          {new Date(schedule.next_due).getTime() <= Date.now() && <strong>Due for review</strong>}
+        </div>
+        <div className="history-actions">
+          <button disabled={busy} onClick={() => openReminder(schedule)}>Open for review</button>
+          <button disabled={busy || new Date(schedule.next_due).getTime() > Date.now()} onClick={() => changeReminder(schedule, 'acknowledge')}>Acknowledge reminder</button>
+          <button disabled={busy} onClick={() => changeReminder(schedule, 'remove')}>Remove reminder</button>
+        </div>
+      </div>)}
+      <p>Acknowledging skips missed occurrences and sets the next future reminder. It does not mark a run as completed.</p>
+    </section>
+    <AutomaticWorkflowSchedules key={selected || 'none'} workflow={workflow}
+      currentInputs={[{ path: uploadedPath, sheet: sheetName }, { path: joinPath, sheet: joinSheet },
+        ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
+      mapping={mapping} request={request} jsonRequest={jsonRequest}
+      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged}
+      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} />
   </div>
 }

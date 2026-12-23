@@ -843,6 +843,169 @@ p {
   text-decoration: underline;
 }
 
+/* Workflow tab */
+.workflow-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.workflow-nav a {
+  padding: 0.55rem 0.85rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--panel-strong);
+  color: var(--text);
+  font-size: 0.85rem;
+  text-decoration: none;
+}
+
+.workflow-nav a:hover,
+.workflow-nav a:focus-visible {
+  border-color: var(--primary-strong);
+  outline: 2px solid var(--primary-strong);
+  outline-offset: 2px;
+}
+
+.workflow-page section[id] {
+  scroll-margin-top: 1rem;
+}
+
+.workflow-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.6rem;
+  padding: 0;
+  margin: 0 0 1.2rem;
+  list-style: none;
+}
+
+.workflow-steps li {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--muted-strong);
+  font-size: 0.85rem;
+}
+
+.workflow-steps span {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 1.7rem;
+  height: 1.7rem;
+  border-radius: 50%;
+  background: rgba(124, 58, 237, 0.25);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.workflow-page h2,
+.workflow-run > h3 {
+  margin: 1.1rem 0 0.7rem;
+}
+
+.workflow-page p {
+  margin: 0.5rem 0;
+}
+
+.workflow-details,
+.workflow-tests > details,
+.workflow-history > details {
+  margin: 0.7rem 0;
+  padding: 0.8rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: rgba(148, 163, 184, 0.05);
+}
+
+.workflow-page summary {
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.workflow-page summary:focus-visible,
+.workflow-review h2:focus-visible {
+  outline: 2px solid var(--primary-strong);
+  outline-offset: 3px;
+}
+
+.workflow-editor details {
+  margin: 0.7rem 0;
+  padding: 0.65rem 0.8rem;
+  border-left: 2px solid var(--border-strong);
+}
+
+.workflow-version,
+.workflow-join,
+.workflow-approval,
+.workflow-export {
+  margin: 0.9rem 0;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: rgba(148, 163, 184, 0.05);
+}
+
+.workflow-version-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.workflow-status {
+  padding: 0.25rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: capitalize;
+}
+
+.workflow-status-approved {
+  border-color: var(--teal);
+}
+
+.workflow-status-draft {
+  border-color: var(--amber);
+}
+
+.workflow-guidance {
+  color: var(--muted-strong);
+}
+
+.workflow-alert {
+  margin-top: 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--amber);
+  border-radius: 14px;
+}
+
+.workflow-page .history-item {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  margin: 0.7rem 0;
+  padding: 1rem;
+}
+
+.workflow-output-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.workflow-output-actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
 /* Toast UI */
 .toasts-root {
   position: fixed;

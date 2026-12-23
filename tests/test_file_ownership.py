@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 from fbroom import main as fb
 
@@ -37,6 +39,24 @@ def upload(name, owner=None):
     return str(path.resolve())
 
 
+def xlsx_bytes(include_archive=True):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Orders"
+    sheet.append(["ID", "Amount", "Status"])
+    sheet.append([1, 12.5, "N/A"])
+    sheet.append([2, None, "null"])
+    sheet["B4"] = "=1+1"
+    if include_archive:
+        other = book.create_sheet("Archive")
+        other.append(["Code", "Description"])
+        other.append(["A-1", "Older record"])
+    output = io.BytesIO()
+    book.save(output)
+    book.close()
+    return output.getvalue()
+
+
 def test_source_access_requires_auth_and_ownership(client):
     own = upload("own.csv", "alice")
     other = upload("other.csv", "bob")
@@ -49,6 +69,108 @@ def test_source_access_requires_auth_and_ownership(client):
         assert client.get("/download", params={"path": path}, headers=headers).status_code == 404
         assert client.post("/uploads/delete", json={"path": path}, headers=headers).status_code == 404
     assert {item["path"] for item in client.get("/uploads", headers=headers).json()["uploads"]} == {own}
+
+
+def test_xlsx_source_preview_uses_selected_worksheet_and_owned_original(client):
+    headers = {"x-test-user": "alice"}
+    uploaded = client.post(
+        "/upload",
+        headers=headers,
+        files={"file": ("orders.xlsx", xlsx_bytes(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    path = uploaded.json()["path"]
+
+    selection = client.post("/inspect", headers=headers, json={"path": path})
+    assert selection.status_code == 200, selection.text
+    assert selection.json()["sheets"] == ["Orders", "Archive"]
+    assert selection.json()["inspection"] is None
+
+    preview = client.post(
+        "/inspect", headers=headers, json={"path": path, "sheet_name": "Orders"}
+    )
+    assert preview.status_code == 200, preview.text
+    inspection = preview.json()["inspection"]
+    assert inspection["columns"] == ["ID", "Amount", "Status"]
+    assert inspection["row_count"] == 3
+    assert inspection["rows"] == [
+        {"ID": 1, "Amount": 12.5, "Status": "N/A"},
+        {"ID": 2, "Amount": None, "Status": "null"},
+        {"ID": None, "Amount": "=1+1", "Status": None},
+    ]
+    assert "style_json" not in inspection["columns"]
+    assert "notes" not in inspection["columns"]
+    assert inspection["sheet_name"] == "Orders"
+    assert preview.json()["sheet_name"] == "Orders"
+
+    archive = client.post(
+        "/inspect", headers=headers, json={"path": path, "sheet_name": "Archive"}
+    )
+    assert archive.status_code == 200, archive.text
+    assert archive.json()["inspection"]["columns"] == ["Code", "Description"]
+    assert archive.json()["inspection"]["rows"] == [
+        {"Code": "A-1", "Description": "Older record"}
+    ]
+
+    assert client.post(
+        "/inspect", headers={"x-test-user": "bob"},
+        json={"path": path, "sheet_name": "Orders"},
+    ).status_code == 404
+
+
+def test_xlsx_source_preview_requires_valid_sheet_and_headers(client):
+    headers = {"x-test-user": "alice"}
+    uploaded = client.post(
+        "/upload",
+        headers=headers,
+        files={"file": ("orders.xlsx", xlsx_bytes(),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    path = uploaded.json()["path"]
+
+    missing = client.post(
+        "/inspect", headers=headers, json={"path": path, "sheet_name": "Missing"}
+    )
+    assert missing.status_code == 400
+    assert "worksheet" in missing.json()["detail"].lower()
+
+    no_selection_for_csv = client.post(
+        "/inspect", headers=headers,
+        json={"path": upload("source.csv", "alice"), "sheet_name": "Orders"},
+    )
+    assert no_selection_for_csv.status_code == 400
+
+
+def test_xlsx_source_preview_selects_its_only_worksheet_automatically(client):
+    headers = {"x-test-user": "alice"}
+    uploaded = client.post(
+        "/upload",
+        headers=headers,
+        files={"file": ("orders.xlsx", xlsx_bytes(include_archive=False),
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+
+    response = client.post(
+        "/inspect", headers=headers, json={"path": uploaded.json()["path"]}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["sheet_name"] == "Orders"
+    assert response.json()["inspection"]["columns"] == ["ID", "Amount", "Status"]
+
+
+def test_csv_inspection_keeps_its_existing_table_shape(client):
+    path = upload("source.csv", "alice")
+    response = client.post(
+        "/inspect", headers={"x-test-user": "alice"}, json={"path": path}
+    )
+    assert response.status_code == 200, response.text
+    inspection = response.json()["inspection"]
+    assert inspection["columns"] == ["id", "name"]
+    assert inspection["rows"] == [{"id": 1, "name": "Alice"}]
+    assert response.json()["sheets"] == []
 
 
 def test_source_rejects_traversal_outside_uploads(client):

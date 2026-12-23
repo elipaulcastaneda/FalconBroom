@@ -772,7 +772,17 @@ def test_desktop_upload_provenance_uses_relative_logical_path(tmp_path, monkeypa
 @pytest.mark.skipif(os.name != "nt", reason="Desktop vault key protection uses Windows DPAPI")
 @pytest.mark.parametrize("block_remote", [False, True])
 def test_desktop_upload_source_inspection_and_join_remain_usable(tmp_path, monkeypatch, block_remote):
+    from openpyxl import Workbook
     import openpyxl.worksheet._writer as worksheet_writer
+
+    workbook = Workbook()
+    workbook.active.title = "Orders"
+    workbook.active.append(["ID", "Status"])
+    workbook.active.append([1, "N/A"])
+    workbook_file = io.BytesIO()
+    workbook.save(workbook_file)
+    workbook.close()
+    workbook_bytes = workbook_file.getvalue()
 
     def reject_untracked_excel_temp(*args, **kwargs):
         raise AssertionError("Excel output tried to use the system temporary directory")
@@ -811,20 +821,30 @@ def test_desktop_upload_source_inspection_and_join_remain_usable(tmp_path, monke
         headers=headers,
         files={"file": ("left.csv", b"id,name\n1,private-left\n", "text/csv")},
     )
+    xlsx = client.post(
+        "/upload",
+        headers=headers,
+        files={"file": ("orders.xlsx", workbook_bytes,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
     right = client.post(
         "/desktop/upload-stream",
         headers={**headers, "X-FalconBroom-Filename": "right.csv", "Content-Type": "application/octet-stream"},
         content=b"id,amount\n1,42\n",
     )
     assert left.status_code == 200, left.text
+    assert xlsx.status_code == 200, xlsx.text
     assert right.status_code == 200, right.text
     assert right.json()["name"] == "right.csv"
     assert client.post("/desktop/upload-stream", headers=headers, content=b"data").status_code == 400
     assert client.post("/desktop/upload-stream", headers={**headers, "X-FalconBroom-Filename": "..%2fother.csv"}, content=b"data").status_code == 400
     left_path = Path(left.json()["path"])
+    xlsx_path = Path(xlsx.json()["path"])
     right_path = Path(right.json()["path"])
     assert not left_path.exists()
     assert desktop_vault.encrypted_path(left_path).is_file()
+    assert not xlsx_path.exists()
+    assert desktop_vault.encrypted_path(xlsx_path).is_file()
     assert b"private-left" not in desktop_vault.encrypted_path(left_path).read_bytes()
     normalized_download = client.get("/download", headers=headers, params={"path": str(left_path)})
     assert normalized_download.status_code == 200, normalized_download.text
@@ -834,8 +854,13 @@ def test_desktop_upload_source_inspection_and_join_remain_usable(tmp_path, monke
 
     profile = client.post("/profile", headers=headers, json={"path": str(left_path)})
     inspection = client.post("/inspect", headers=headers, json={"path": str(left_path)})
+    xlsx_inspection = client.post("/inspect", headers=headers, json={"path": str(xlsx_path)})
     assert profile.status_code == 200, profile.text
     assert inspection.status_code == 200, inspection.text
+    assert xlsx_inspection.status_code == 200, xlsx_inspection.text
+    assert xlsx_inspection.json()["sheet_name"] == "Orders"
+    assert xlsx_inspection.json()["inspection"]["columns"] == ["ID", "Status"]
+    assert xlsx_inspection.json()["inspection"]["rows"] == [{"ID": 1, "Status": "N/A"}]
     with monkeypatch.context() as patch:
         patch.setattr(fb, "generate_plain_language_suggestions", lambda metadata: [{"text": "replacement"}])
         metadata = client.post("/metadata", headers=headers, json={"path": str(left_path)})
