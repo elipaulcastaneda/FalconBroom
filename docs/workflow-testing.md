@@ -266,6 +266,67 @@ the schedule's **Last result** and its run in history. Try **Pause** and
 Automatic schedules use only joins saved in the selected approved version, not
 unsaved manual joins. Missing files, schema changes, blocking rules and errors
 can pause them. Inspect history before resuming an interrupted run.
+For a saved-join schedule, optionally select **Warn when saved joins contain
+rows with no matching key**. A completed run with unmatched rows displays a
+relationship warning; this does not block the run or delivery. Counts cover
+join stages, so a row may be counted in more than one stage. Warnings are
+shown in the app while it is open and signed in.
+
+To try freshness alerts, choose a local input, set a threshold in hours and
+save the schedule. Make the file older than that threshold and keep the app
+open and signed in. The schedule shows a warning at an idle check; update the
+file and check that the warning clears. For a folder, the newest supported file
+determines freshness; empty or unavailable folders also warn. Vault inputs are
+not checked. One monitored schedule is checked per idle poll and due work takes
+priority, so checks can be delayed. Paused schedules are not monitored.
+
+Use **Turn on Windows notifications** on the saved schedule to opt in. A new
+freshness or relationship warning, or a schedule pause, can display a generic
+Windows notification without names, paths or row values. Test on an installed
+Windows build with notifications enabled in Windows settings; Windows may keep
+notifications after sign-out. Turn them off using the same schedule control.
+
+### Folder inputs and retention
+
+1. Make a separate local test folder and copy `orders.csv` into it. Upload and
+   match `orders.csv` as the sample above the schedule form. Select **Scan a
+   local folder**, choose that folder, and verify its volume and folder ID.
+2. Set a first run a few minutes ahead and confirm the schedule. Keep the app
+   open and signed in. Existing files are included. Wait at least 60 seconds
+   after writing the test file and observe one completed run and then a
+   **no_changes** result. Modify the file, wait for the next due check and
+   verify a new whole-file run. The original remains untouched; selected
+   filenames are recorded in the encrypted run history.
+3. For a saved join, choose folders for the main and join inputs and upload
+   matching samples above the form. Use the same filename stem, such as
+   `batch.csv` in both folders. Changing the join file produces another run.
+   Missing or duplicate stems pause the schedule. Subfolders are not scanned.
+4. Open **Review retention cleanup**, select an age or a newest-item count,
+   and preview candidates. Runs and input snapshots are counted separately.
+   Confirm deletion individually only for synthetic items you no longer need.
+   Referenced items and recent reviews may be protected. Snapshot discovery
+   only covers files tagged by this source revision; no automatic deletion is
+   performed. Review retention before removing the schedule: its retention
+   review will no longer be available after removal.
+
+The 60-second settling time cannot guarantee a producer has finished writing.
+Folder changes are observed only at checks; a file removed and restored
+unchanged between checks may not be detected.
+After an interruption or a failed folder input, inspect the displayed input,
+run history and any destination before choosing **Mark input processed** or
+**Retry input after review**. Retrying may duplicate a completed run or
+delivery; marking processed can skip an unfinished run. Resume separately.
+Copies outside the app and filesystem remnants are not erased.
+
+New folder runs can recover automatically if interrupted before execution
+begins, or if a completed vault-only run has a readable output matching its
+recorded digest. Delivery schedules and other uncertain cases still pause for
+review. Older run records without a digest also require review.
+
+Open **Evidence report** on a history item to preview its saved run metadata.
+You can explicitly save an unencrypted HTML, JSON or Markdown report. Reports
+omit row data but can contain sensitive filenames, column names and quality
+details. The report is not a signature or proof of delivery.
 
 ## 10. Archive or permanently delete a version
 

@@ -6,9 +6,19 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 use keyring::Entry;
+use tauri_plugin_notification::NotificationExt;
 
 
 struct BackendChild(Arc<Mutex<Option<Child>>>);
+
+#[tauri::command]
+fn notify_workflow_attention(app: tauri::AppHandle) -> Result<(), String> {
+    app.notification().builder()
+        .title("FalconBroom")
+        .body("A workflow needs attention. Open FalconBroom to review.")
+        .show()
+        .map_err(|error| format!("Could not show Windows notification: {error}"))
+}
 
 struct BackendPort(u16);
 struct BackendSecret(String);
@@ -456,11 +466,12 @@ fn main() {
     let exit_handle = BackendChild(backend_child.0.clone());
 
     let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .manage(backend_child)
         .manage(BackendPort(port))
         .manage(BackendSecret(secret.clone()))
         .manage(BackendMode { base: base.clone(), remote: remote.is_some(), interaction: Arc::new(Mutex::new(false)) })
-        .invoke_handler(tauri::generate_handler![pick_file_and_profile, set_remote_services, choose_recovery_export_path, choose_workflow_folder, choose_workflow_input_file, secure_store_get, secure_store_set, secure_store_delete])
+        .invoke_handler(tauri::generate_handler![pick_file_and_profile, set_remote_services, choose_recovery_export_path, choose_workflow_folder, choose_workflow_input_file, secure_store_get, secure_store_set, secure_store_delete, notify_workflow_attention])
         .setup(move |app| {
             match spawn_backend(port, &data_dir, &secret, remote.is_some(), &account_project) {
                 Ok(c) => app.state::<BackendChild>().set(c),

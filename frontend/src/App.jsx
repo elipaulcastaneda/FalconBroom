@@ -14,6 +14,7 @@ import { uploadRequest } from './uploadRequest.mjs'
 import { createDesktopWorkflowStore } from './desktopWorkflowStore.mjs'
 import { bindAccountFetch } from './accountBoundFetch.mjs'
 import { isDesktop } from './credentialStorage'
+import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
 import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
@@ -478,6 +479,7 @@ export default function App() {
   const [reminderError, setReminderError] = useState('')
   const [automaticScheduleError, setAutomaticScheduleError] = useState('')
   const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
+  const [workflowNotificationError, setWorkflowNotificationError] = useState('')
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
   const schedulePassphrases = useRef({ owner: null, values: {} })
   if (schedulePassphrases.current.owner !== workflowAccount.current) {
@@ -528,6 +530,7 @@ export default function App() {
   useEffect(() => {
     setAutomaticScheduleError('')
     setAutomaticScheduleNotice('')
+    setWorkflowNotificationError('')
     if (!accountWorkflowEnabled || !workflowOwner || workflowOwner !== workflowAccount.current) return
     let active = true
     let checking = false
@@ -548,12 +551,24 @@ export default function App() {
         })
         if (!response.ok) throw new Error(`Could not check automatic schedules (${response.status})`)
         const result = await response.json()
-        if (active) {
+        if (active && workflowOwner === workflowAccount.current) {
           setAutomaticScheduleError('')
           if (result.schedule) {
             const last = result.schedule.last_result
-            setAutomaticScheduleNotice(`${result.schedule.workflow_name}: ${last?.status || result.schedule.state}${last?.message ? ` — ${last.message}` : ''}`)
+            setAutomaticScheduleNotice(result.freshness_event
+              ? `${result.schedule.workflow_name}: input freshness ${result.freshness_event === 'resolved' ? 'warning resolved' : 'warning; review automatic schedules'}`
+              : `${result.schedule.workflow_name}: ${last?.status || result.schedule.state}${last?.message ? ` — ${last.message}` : ''}`)
             setScheduleRevision(value => value + 1)
+            if (shouldNotifyWorkflow(result)) {
+              try {
+                await window.__TAURI_INTERNALS__.invoke('notify_workflow_attention')
+                if (active && workflowOwner === workflowAccount.current) setWorkflowNotificationError('')
+              } catch (error) {
+                if (active && workflowOwner === workflowAccount.current) {
+                  setWorkflowNotificationError(`Windows notification failed: ${String(error.message || error)}`)
+                }
+              }
+            }
           }
         }
       } catch (error) {
@@ -5655,6 +5670,7 @@ export default function App() {
         </div>}
         {reminderError && <div className="card" role="alert">{reminderError}. Reminders may be unavailable.</div>}
         {automaticScheduleError && <div className="card" role="alert">{automaticScheduleError}. Automatic runs may be unavailable.</div>}
+        {workflowNotificationError && <div className="card" role="alert">{workflowNotificationError}. Check Windows notification settings and review workflows in the app.</div>}
         {automaticScheduleNotice && <div className="card" role="status">{automaticScheduleNotice}
           <button onClick={() => setActiveTab('reusable_workflows')}>View automatic schedules</button>
           <button onClick={() => setAutomaticScheduleNotice('')}>Dismiss</button>

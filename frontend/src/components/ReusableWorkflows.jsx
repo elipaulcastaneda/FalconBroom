@@ -4,6 +4,7 @@ import { uploadRequest } from '../uploadRequest.mjs'
 import WorkflowTestCases from './WorkflowTestCases'
 import AutomaticWorkflowSchedules from './AutomaticWorkflowSchedules'
 import BranchGraphEditor from './BranchGraphEditor'
+import WorkflowEvidence from './WorkflowEvidence'
 
 async function jsonRequest(request, url, options) {
   const response = await request(url, options)
@@ -1677,10 +1678,12 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <strong>{run.workflow_name}</strong> · {run.status === 'running' ? 'Started; completion not confirmed' : run.status}
           <div>Version {run.workflow_version} · Input: {run.input_name}</div>
           {run.automatic_schedule_id && <div>Automatic schedule: {run.automatic_schedule_id}</div>}
+          {run.automatic_input_names && <div>Scheduled input files: {run.automatic_input_names.join(', ')}</div>}
           <div>Started: {new Date(run.started_at).toLocaleString()}</div>
           {run.finished_at && <div>Finished: {new Date(run.finished_at).toLocaleString()}</div>}
           {run.status === 'completed' && <div>{run.input_rows} input rows{run.output_manifest?.length ? ' (named outputs below)' : ` → ${run.output_rows} output rows`}</div>}
           {run.error && <div>{run.error}</div>}
+          <WorkflowEvidence run={run} />
           <details>
             <summary>Run details</summary>
             <p>Engine: {run.engine_version}</p>
@@ -1776,7 +1779,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       currentInputs={[{ path: uploadedPath, sheet: sheetName }, { path: joinPath, sheet: joinSheet },
         ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
       mapping={mapping} request={request} jsonRequest={jsonRequest}
-      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged}
+      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh}
       setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} />
   </div>
 }

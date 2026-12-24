@@ -40,6 +40,7 @@ def main() -> int:
         "--collect-all", "polars",
         "--collect-all", "duckdb",
         "--collect-all", "cryptography",
+        "--collect-all", "tzdata",
         "--add-data", f"{ROOT / 'fbroom' / 'data'}{os.pathsep}fbroom/data",
         "--hidden-import", "multipart",
         "--exclude-module", "tkinter",

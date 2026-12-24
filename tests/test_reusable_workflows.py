@@ -2450,8 +2450,39 @@ def test_synthetic_case_uses_input_cleaning_and_post_join_steps(desktop):
 def _make_automatic_schedule_due(schedule):
     with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
         path = main.RECIPES_DIR / f"{schedule['id']}.json"
-        schedule["next_due"] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
-        main._write_record(path, schedule)
+        record = main._read_record(path)
+        record.update(schedule)
+        record.pop("folder_pending", None)
+        record["next_due"] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        main._write_record(path, record)
+
+
+def test_automatic_calendar_preview_and_catch_up(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    calendar = {"timezone": "America/New_York", "start_date": "2020-01-01", "time": "09:00",
+                "kind": "weekly", "weekdays": [0, 1, 2, 3, 4]}
+    preview = client.post(f"{endpoint}/calendar-preview", headers=headers("a"), json={"calendar": calendar})
+    assert preview.status_code == 200 and len(preview.json()["upcoming"]) == 5
+    assert all(datetime.fromisoformat(value).hour == 9 for value in preview.json()["upcoming"])
+    assert client.post(f"{endpoint}/calendar-preview", headers=headers("a"), json={
+        "calendar": {**calendar, "timezone": "invalid/zone"},
+    }).status_code == 400
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "vault", "path": source}],
+        "first_due": datetime.now(timezone.utc).isoformat(), "interval_days": 7,
+        "calendar": calendar, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    assert schedule["calendar"] == calendar
+    _make_automatic_schedule_due(schedule)
+    completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert completed["last_result"]["status"] == "completed"
+    assert datetime.fromisoformat(completed["next_due"]) > datetime.now(timezone.utc)
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"] is None
 
 
 def test_automatic_schedule_is_opt_in_owned_and_catches_up_once(desktop, monkeypatch):
@@ -2497,6 +2528,81 @@ def test_automatic_schedule_is_opt_in_owned_and_catches_up_once(desktop, monkeyp
     assert client.post(archive, headers=headers("a"), json={"archive": False, "confirm": True}).status_code == 200
     assert client.post(f"{endpoint}/{schedule_id}/resume", headers=headers("a")).json()["schedule"]["state"] == "active"
     assert client.post(f"{endpoint}/{schedule_id}/remove", headers=headers("a")).status_code == 200
+
+
+def test_automatic_freshness_alerts_check_local_files_without_running(desktop, tmp_path):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    source = tmp_path / "scheduled.csv"
+    source.write_bytes(b"name,id\nAlice,001\n")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    body = {"workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(source)}],
+            "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "interval_days": 1, "freshness_hours": 1, "confirm": True}
+    for invalid in (0, 8761):
+        assert client.post(endpoint, headers=headers("a"), json={**body, "freshness_hours": invalid}).status_code == 400
+    for invalid in (True, 1.5):
+        assert client.post(endpoint, headers=headers("a"), json={**body, "freshness_hours": invalid}).status_code == 422
+    saved = client.post(endpoint, headers=headers("a"), json=body)
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    notify = f"{endpoint}/{schedule['id']}"
+    assert not schedule.get("windows_notifications")
+    assert client.post(f"{notify}/enable-notifications", headers=headers("a")).status_code == 400
+    assert client.post(f"{notify}/enable-notifications", headers=headers("b"), json={"confirm": True}).status_code == 404
+    enabled = client.post(f"{notify}/enable-notifications", headers=headers("a"), json={"confirm": True})
+    assert enabled.json()["schedule"]["windows_notifications"] is True
+    disabled = client.post(f"{notify}/disable-notifications", headers=headers("a"))
+    assert "windows_notifications" not in disabled.json()["schedule"]
+    assert client.post(f"{notify}/enable-notifications", headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert client.post(f"{endpoint}/tick", headers=headers("b")).json()["schedule"] is None
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"] is None
+    old = datetime.now().timestamp() - 7200
+    os.utime(source, (old, old))
+    warning = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert warning["freshness_event"] == "warning"
+    assert warning["schedule"]["windows_notifications"] is True
+    assert warning["schedule"]["freshness_alert"]["issues"] == [{"input": 1, "status": "stale"}]
+    assert warning["schedule"]["last_result"] is None
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"] is None
+    now = datetime.now().timestamp()
+    os.utime(source, (now, now))
+    resolved = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert resolved["freshness_event"] == "resolved"
+    assert "freshness_alert" not in resolved["schedule"]
+    future = now + 3600
+    os.utime(source, (future, future))
+    warning = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert warning["schedule"]["freshness_alert"]["issues"] == [{"input": 1, "status": "future_timestamp"}]
+    source.unlink()
+    warning = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert warning["schedule"]["freshness_alert"]["issues"] == [{"input": 1, "status": "unavailable"}]
+    assert client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"] == []
+    assert client.post(f"{endpoint}/{schedule['id']}/pause", headers=headers("a")).status_code == 200
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"] is None
+
+
+def test_automatic_freshness_alerts_check_empty_and_changed_folder(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "input"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder),
+        "sample_path": sample, "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "freshness_hours": 2, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    warning = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert warning["schedule"]["freshness_alert"]["issues"] == [{"input": 1, "status": "empty"}]
+    (folder / "new.csv").write_bytes(b"name,id\nAlice,001\n")
+    resolved = client.post(f"{endpoint}/tick", headers=headers("a")).json()
+    assert resolved["freshness_event"] == "resolved"
+    assert "freshness_alert" not in resolved["schedule"]
 
 
 def test_automatic_local_inputs_stop_on_schema_or_quality_and_deliver(desktop, tmp_path):
@@ -2590,6 +2696,344 @@ def test_automatic_schedule_uses_explicit_mapping_and_saved_joins(desktop, tmp_p
     history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
     with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
         assert desktop_vault.read_bytes(Path(history[0]["output_path"])) == b"name,id,note,right.id,right.region,right.category\nalice,001,hello,001,West,retail\n"
+
+
+def test_automatic_join_relationship_warning_is_opt_in(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    right, _ = upload("a", "regions.csv", b"id,region\n001,West\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    response = client.post(f"/desktop/reusable-workflows/{base['id']}/save-join-version", headers=headers("a"), json={
+        "source_path": right, "left_key": "id", "right_key": "id", "join_type": "left",
+    })
+    assert response.status_code == 200, response.text
+    joined = response.json()["workflow"]
+    assert client.post(f"/desktop/reusable-workflows/{joined['id']}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    body = {"workflow_id": joined["id"], "inputs": [{"kind": "vault", "path": source},
+            {"kind": "vault", "path": right}], "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "interval_days": 1, "confirm": True}
+    for enabled in (False, True):
+        response = client.post(endpoint, headers=headers("a"), json={**body, "warn_unmatched_joins": enabled})
+        assert response.status_code == 200, response.text
+        schedule = response.json()["schedule"]
+        _make_automatic_schedule_due(schedule)
+        result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+        assert result["state"] == "active"
+        assert result["last_result"]["status"] == ("relationship_warning" if enabled else "completed")
+        if enabled:
+            assert "1 join-stage row" in result["last_result"]["message"]
+            assert result["last_relationship_warning"]["unmatched_rows"] == 1
+            with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+                desktop_vault.write_encrypted_bytes(Path(right), b"id,region\n001,West\n002,East\n")
+            _make_automatic_schedule_due(result)
+            resolved = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+            assert resolved["last_result"]["status"] == "completed"
+            assert "last_relationship_warning" not in resolved
+        assert client.post(f"{endpoint}/{schedule['id']}/remove", headers=headers("a")).status_code == 200
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    assert len(history) == 3 and all(run["status"] == "completed" for run in history)
+
+
+def test_automatic_folder_inputs_match_and_detect_join_changes(desktop, tmp_path):
+    client, headers, upload = desktop
+    main_sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    right_sample, _ = upload("a", "regions.csv", b"id,region\n001,West\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    joined = client.post(f"/desktop/reusable-workflows/{base['id']}/save-join-version", headers=headers("a"), json={
+        "source_path": right_sample, "left_key": "id", "right_key": "id", "join_type": "left",
+    }).json()["workflow"]
+    assert client.post(f"/desktop/reusable-workflows/{joined['id']}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    left = tmp_path / "left"
+    right = tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    body = {"workflow_id": joined["id"], "inputs": [
+        {"kind": "folder", "path": str(left), "sample_path": main_sample,
+         "folder_identity": main.workflow_schedule_files.folder_identity(str(left))},
+        {"kind": "folder", "path": str(right), "sample_path": right_sample,
+         "folder_identity": main.workflow_schedule_files.folder_identity(str(right))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1,
+        "warn_unmatched_joins": True, "confirm": True}
+    saved = client.post(endpoint, headers=headers("a"), json=body)
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    left_file, right_file = left / "Sales.csv", right / "sales.csv"
+    left_file.write_bytes(b"name,id\nAlice,001\nBob,002\n")
+    old = (datetime.now().timestamp() - 120)
+    os.utime(left_file, (old, old))
+    _make_automatic_schedule_due(schedule)
+    missing = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert missing["state"] == "paused" and "No matching input" in missing["last_result"]["message"]
+    right_file.write_bytes(b"id,region\n001,West\n")
+    os.utime(right_file, (old, old))
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert first["last_result"]["status"] == "relationship_warning", first
+    drained = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert drained["last_result"]["status"] == "no_changes"
+    assert drained["last_relationship_warning"]["run_id"] == first["last_result"]["run_id"]
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"] is None
+    right_file.write_bytes(b"id,region\n001,East\n002,North\n")
+    os.utime(right_file, (old, old))
+    _make_automatic_schedule_due(drained)
+    second = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert second["last_result"]["status"] == "completed", second
+    assert "last_relationship_warning" not in second
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    assert len(history) == 2
+    assert history[0]["automatic_input_names"] == ["Sales.csv", "sales.csv"]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert b"East" in desktop_vault.read_bytes(Path(history[0]["output_path"]))
+    assert left_file.read_bytes() == b"name,id\nAlice,001\nBob,002\n"
+
+
+def test_automatic_folder_waits_and_interruption_requires_reconciliation(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "input"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder),
+        "sample_path": sample, "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    (folder / "new.csv").write_bytes(b"name,id\nAlice,001\n")
+    _make_automatic_schedule_due(schedule)
+    waiting = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert waiting["last_result"]["status"] == "waiting" and waiting["state"] == "active"
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        path = main.RECIPES_DIR / f"{schedule['id']}.json"
+        record = main._read_record(path)
+        record["state"] = "running"
+        record["folder_inflight"] = {"key": "new", "name": "new.csv", "signature": "a" * 64}
+        main._write_record(path, record)
+    interrupted = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert interrupted["state"] == "paused" and interrupted["folder_pending"]["name"] == "new.csv"
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 409
+    assert client.post(f"{endpoint}/{schedule['id']}/retry-input", headers=headers("a"), json={"confirm": False}).status_code == 400
+    assert client.post(f"{endpoint}/{schedule['id']}/retry-input", headers=headers("a"), json={"confirm": True}).status_code == 200
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+
+
+def test_folder_recovery_only_when_completion_is_proven(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "input"
+    folder.mkdir()
+    file = folder / "test.csv"
+    file.write_bytes(b"name,id\nAlice,001\n")
+    old = datetime.now().timestamp() - 120
+    os.utime(file, (old, old))
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    response = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder),
+        "sample_path": sample, "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert response.status_code == 200, response.text
+    schedule = response.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        path = main.RECIPES_DIR / f"{schedule['id']}.json"
+        record = main._read_record(path)
+        record.update(state="running", folder_inflight={"key": "test", "signature": "a" * 64,
+                      "name": "test.csv", "recovery_protocol": 1})
+        main._write_record(path, record)
+    recovered = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert recovered["state"] == "active" and recovered["last_result"]["status"] == "recovered"
+    completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert completed["last_result"]["status"] == "completed", completed
+    run_id = completed["last_result"]["run_id"]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        record = main._read_record(path)
+        signature = record["folder_ledger"].pop("test")
+        record.update(state="running", folder_inflight={"key": "test", "signature": signature,
+                      "name": "test.csv", "recovery_protocol": 1, "run_id": run_id})
+        main._write_record(path, record)
+    recovered = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert recovered["state"] == "active" and recovered["last_result"]["run_id"] == run_id
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]["last_result"]["status"] == "no_changes"
+    assert len(client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]) == 1
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        record = main._read_record(path)
+        record.update(state="running", folder_inflight={"key": "test", "signature": signature,
+                      "name": "test.csv", "recovery_protocol": 1, "run_id": run_id})
+        record["output_folder"] = str(folder)
+        main._write_record(path, record)
+    paused = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert paused["state"] == "paused" and paused["folder_pending"]["run_id"] == run_id
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        record = main._read_record(path)
+        record["state"] = "running"
+        record["output_folder"] = None
+        main._write_record(path, record)
+        run_path = main.HISTORY_DIR / f"{run_id}.json"
+        run = main._read_record(run_path)
+        desktop_vault.write_encrypted_bytes(Path(run["output_path"]), b"different output")
+    paused = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert paused["state"] == "paused" and paused["folder_pending"]["run_id"] == run_id
+    assert "does not match" in paused["last_result"]["message"]
+
+
+def test_automatic_folder_ambiguity_and_schema_drift_pause(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "input"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder),
+        "sample_path": sample, "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    first, duplicate = folder / "sales.csv", folder / "sales.tsv"
+    first.write_bytes(b"unexpected,id\nAlice,001\n")
+    duplicate.write_bytes(b"name\tid\nAlice\t001\n")
+    old = datetime.now().timestamp() - 120
+    os.utime(first, (old, old))
+    os.utime(duplicate, (old, old))
+    _make_automatic_schedule_due(schedule)
+    paused = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert paused["state"] == "paused" and "ambiguous" in paused["last_result"]["message"]
+    duplicate.unlink()
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    drift = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert drift["state"] == "paused" and "columns changed" in drift["last_result"]["message"]
+    assert drift["folder_pending"]["name"] == "sales.csv"
+    assert client.post(f"{endpoint}/{schedule['id']}/retry-input", headers=headers("a"), json={"confirm": True}).status_code == 200
+    first.write_bytes(b"name,id\nAlice,001\n")
+    os.utime(first, (old, old))
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert result["last_result"]["status"] == "completed", result
+
+
+def test_automatic_folder_drains_each_input_and_rejects_replaced_folder(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "input"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder),
+        "sample_path": sample, "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    old = datetime.now().timestamp() - 120
+    for name in ("one.csv", "two.csv"):
+        path = folder / name
+        path.write_bytes(b"name,id\nAlice,001\n")
+        os.utime(path, (old, old))
+    _make_automatic_schedule_due(schedule)
+    for _ in range(2):
+        result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+        assert result["last_result"]["status"] == "completed", result
+    assert len(client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]) == 2
+    drained = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert drained["last_result"]["status"] == "no_changes"
+    folder.rename(tmp_path / "old-input")
+    folder.mkdir()
+    _make_automatic_schedule_due(drained)
+    replaced = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert replaced["state"] == "paused" and "folder has changed" in replaced["last_result"]["message"]
+    assert len(client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]) == 2
+
+
+def test_automatic_retention_rechecks_references_and_review_leases(desktop, tmp_path):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    original = tmp_path / "business.csv"
+    original.write_bytes(b"name,id\nAlice,001\n")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(original)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert completed["last_result"]["status"] == "completed", completed
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    run = history[0]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        run_path = main.HISTORY_DIR / f"{run['id']}.json"
+        schedule_path = main.RECIPES_DIR / f"{schedule['id']}.json"
+        record = main._read_record(run_path)
+        record["started_at"] = (datetime.now(timezone.utc) - timedelta(days=90)).isoformat()
+        main._write_record(run_path, record)
+        source = main.UPLOAD_DIR / run["input_name"]
+        meta = source.with_name(source.name + ".meta.json")
+        old = (datetime.now(timezone.utc) - timedelta(days=90)).timestamp()
+        os.utime(desktop_vault.encrypted_path(source), (old, old))
+        assert main._read_record(meta)["automatic_schedule_id"] == schedule["id"]
+    retention = "/desktop/reusable-workflows/retention"
+    settings = {"schedule_id": schedule["id"], "mode": "age", "value": 30}
+    assert client.post(f"{retention}/preview", headers=headers("b"), json=settings).status_code == 404
+    assert client.post(f"{retention}/preview", headers=headers("a"), json={
+        **settings, "mode": "count", "value": 1,
+    }).json()["candidates"] == []
+    candidates = client.post(f"{retention}/preview", headers=headers("a"), json=settings).json()["candidates"]
+    run_candidate = next(item for item in candidates if item["kind"] == "run")
+    snapshot = next(item for item in candidates if item["kind"] == "snapshot")
+    assert run_candidate["blocked"] and snapshot["blocked"]
+    assert client.post(f"{retention}/remove", headers=headers("a"), json={
+        **settings, "kind": "run", "identifier": run["id"], "confirm": True,
+    }).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        schedule_record = main._read_record(schedule_path)
+        schedule_record["last_result"] = None
+        main._write_record(schedule_path, schedule_record)
+    delete_run = {**settings, "kind": "run", "identifier": run["id"], "confirm": True}
+    assert client.post(f"{retention}/remove", headers=headers("a"), json={**delete_run, "confirm": False}).status_code == 400
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        reference = main.HISTORY_DIR / "workflowreference_test.json"
+        main._write_record(reference, {"run_id": run["id"]})
+    assert client.post(f"{retention}/remove", headers=headers("a"), json=delete_run).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        main._delete_record(reference)
+    removed = client.post(f"{retention}/remove", headers=headers("a"), json=delete_run)
+    assert removed.status_code == 200, removed.text
+    candidates = client.post(f"{retention}/preview", headers=headers("a"), json=settings).json()["candidates"]
+    snapshot = next(item for item in candidates if item["kind"] == "snapshot")
+    assert "review" in snapshot["blocked"].lower()
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        metadata = main._read_record(meta)
+        metadata["review_protected_until"] = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+        main._write_record(meta, metadata)
+    candidates = client.post(f"{retention}/preview", headers=headers("a"), json=settings).json()["candidates"]
+    assert next(item for item in candidates if item["kind"] == "snapshot")["blocked"] is None
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        conversion = main.UPLOAD_DIR / "converted.json"
+        converted_csv = main.UPLOAD_DIR / "converted.csv"
+        desktop_vault.write_encrypted_bytes(converted_csv, b"example\n")
+        main._write_record(conversion, {"source_path": str(source)})
+    snapshot_removal = {**settings, "kind": "snapshot", "identifier": source.name, "confirm": True}
+    assert client.post(f"{retention}/remove", headers=headers("a"), json=snapshot_removal).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        desktop_vault.delete(conversion)
+        desktop_vault.delete(converted_csv)
+    removed = client.post(f"{retention}/remove", headers=headers("a"), json={
+        **snapshot_removal,
+    })
+    assert removed.status_code == 200, removed.text
+    assert original.read_bytes() == b"name,id\nAlice,001\n"
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert not desktop_vault.exists(source) and not desktop_vault.exists(meta)
 
 
 @pytest.mark.parametrize("delivery_format", ["plaintext", "encrypted_zip"])
@@ -2797,8 +3241,12 @@ def test_automatic_schedule_requires_folder_reauthorization_on_replacement_or_le
     result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert result["last_result"]["status"] == "completed", result
     assert Path(result["last_result"]["delivery_path"]).parent == folder
-    result.pop("output_folder_identity")
     _make_automatic_schedule_due(result)
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        schedule_path = main.RECIPES_DIR / f"{schedule['id']}.json"
+        legacy_record = main._read_record(schedule_path)
+        legacy_record.pop("output_folder_identity")
+        main._write_record(schedule_path, legacy_record)
     legacy = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert legacy["state"] == "paused" and legacy["last_result"]["status"] == "folder_reauthorization_required"
 

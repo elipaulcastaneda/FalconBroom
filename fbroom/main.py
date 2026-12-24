@@ -5,6 +5,7 @@ import json
 import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import shutil
 import tempfile
 import io
@@ -20,7 +21,7 @@ import time
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from starlette.background import BackgroundTask
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, StrictInt
 if __name__ == '__main__' and __package__ is None:
     # When running this file directly (python fbroom/main.py), ensure the
     # package root is on sys.path so relative imports work.
@@ -38,7 +39,7 @@ from . import desktop_remote_services as remote_services
 from .desktop_workspace import WorkspaceDirectory, account_workspace, current_account, snapshot_directory
 from .desktop_account_identity import verify_account as verify_desktop_account
 from .desktop_request_gate import DesktopRequestGate, desktop_startup_gate
-from .desktop_inspection_store import migrate_inspections, read_inspection, write_inspection
+from .desktop_inspection_store import InspectionProtectionError, migrate_inspections, read_inspection, write_inspection
 from .engine import (
     Cleaner,
     _is_polars_df,
@@ -69,7 +70,7 @@ from .ingest import convert_uploaded_file, generate_plain_language_suggestions
 from .step_catalog import TEMPLATE_ACTIONS, parse_instruction, parse_machine_template
 from .ingest import _google_drive_access_token
 from .recipe_schema import Recipe
-from . import strict_workflow, strict_workbook, strict_transforms, workflow_quality, workflow_suggestions, workflow_test_cases, workflow_schedule_files, workflow_graph
+from . import strict_workflow, strict_workbook, strict_transforms, workflow_quality, workflow_suggestions, workflow_test_cases, workflow_schedule_files, workflow_folder_inputs, workflow_graph, workflow_calendar
 from typing import Optional, Any, List
 import jwt
 try:
@@ -2691,6 +2692,8 @@ class ReusableWorkflowAutomaticInputSpec(BaseModel):
     kind: str
     path: str
     sheet_name: Optional[str] = None
+    sample_path: Optional[str] = None
+    folder_identity: Optional[dict[str, str]] = None
 
 
 class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
@@ -2699,18 +2702,21 @@ class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
     column_mapping: dict[str, str] = Field(default_factory=dict)
     first_due: datetime
     interval_days: int
+    calendar: Optional[dict] = None
     output_folder: Optional[str] = None
     output_folder_identity: Optional[dict[str, str]] = None
     delivery_format: str = "plaintext"
     remember_passphrase: bool = False
     passphrase: Optional[SecretStr] = None
     allow_extra_columns: bool = False
+    warn_unmatched_joins: bool = False
+    freshness_hours: Optional[StrictInt] = None
     delivery_outputs: list[str] = Field(default_factory=list)
     confirm: bool = False
 
 
 class AutomaticSchedulePassphraseSpec(BaseModel):
-    passphrase: SecretStr
+    passphrase: Optional[SecretStr] = None
     confirm: bool = False
 
 
@@ -2735,6 +2741,22 @@ class ReusableWorkflowCleanupSpec(BaseModel):
 
 class AutomaticScheduleTickSpec(BaseModel):
     passphrases: dict[str, str] = Field(default_factory=dict)
+
+
+class AutomaticScheduleCalendarSpec(BaseModel):
+    calendar: dict
+
+
+class AutomaticScheduleRetentionSpec(BaseModel):
+    schedule_id: str
+    mode: str
+    value: int
+
+
+class AutomaticScheduleRetentionRemoveSpec(AutomaticScheduleRetentionSpec):
+    kind: str
+    identifier: str
+    confirm: bool = False
 
 
 _WORKFLOW_CHAIN_MAX_BYTES = 400 * 1024 * 1024
@@ -4014,6 +4036,15 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
         comparison["previous_run_id"] = previous_run["id"]
         comparison["previous_finished_at"] = previous_run.get("finished_at")
     now = datetime.now(timezone.utc)
+    for source in [spec.source_path, *(stage["source_path"] for stage in joins)]:
+        source_file = Path(source)
+        if (re.fullmatch(r"workflowinput_[0-9a-f]{32}\.(csv|tsv|json|parquet|xlsx)", source_file.name)
+                and source_file.resolve().parent == UPLOAD_DIR.resolve()):
+            metadata_path = source_file.with_name(source_file.name + ".meta.json")
+            metadata = _read_record(metadata_path)
+            if metadata.get("automatic_schedule_id"):
+                metadata["review_protected_until"] = (now + timedelta(minutes=10)).isoformat()
+                _write_record(metadata_path, metadata)
     token = jwt.encode({
         "sub": str(user["id"]), "workflow_id": workflow_id, "source_path": spec.source_path,
         "sha256": hashlib.sha256(raw).hexdigest(), "run_id": f"workflowrun_{uuid4().hex}",
@@ -4153,6 +4184,12 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
     }
     if schedule_id is not None:
         run["automatic_schedule_id"] = schedule_id
+        names = review.get("automatic_input_names")
+        if names is not None:
+            if not isinstance(names, list) or len(names) != len(joins) + 1 or any(
+                    not isinstance(name, str) or not name or Path(name).name != name for name in names):
+                raise HTTPException(status_code=400, detail="Invalid automatic input names")
+            run["automatic_input_names"] = names
     _write_record(history_path, run)
     is_xlsx = Path(source_path).suffix.lower() == ".xlsx"
     graph = _checked_workflow_graph(record) if record.get("branch_graph") else None
@@ -4235,6 +4272,7 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
             "input_rows": len(table.rows), "output_rows": len(output.rows),
             "steps": results,
             "output_columns": output.columns, "quality_findings": findings,
+            "output_sha256": hashlib.sha256(content).hexdigest(),
         })
         if graph:
             run["output_manifest"] = manifest
@@ -4445,23 +4483,29 @@ def _automatic_schedules(user):
 
 
 def _public_automatic_schedule(record):
+    inflight = record.get("folder_inflight")
     return {
-        **{key: value for key, value in record.items() if key != "zip_passphrase"},
+        **{key: value for key, value in record.items() if key not in {"zip_passphrase", "folder_ledger", "folder_inflight"}},
+        "folder_pending": {"name": inflight["name"], "run_id": inflight.get("run_id")} if inflight else None,
         "passphrase_remembered": "zip_passphrase" in record,
     }
 
 
-def _automatic_schedule_inputs(inputs, user, created):
+def _automatic_schedule_inputs(inputs, user, created, contents=None, schedule_id=None):
     paths, columns = [], []
     for item in inputs:
         if item["kind"] == "vault":
             path = item["path"]
-        elif item["kind"] == "local":
-            raw = workflow_schedule_files.read_input(item["path"])
+        elif item["kind"] in {"local", "folder"}:
+            raw = contents[len(paths)] if contents is not None else workflow_schedule_files.read_input(item["path"])
             path = str(UPLOAD_DIR / f"workflowinput_{uuid4().hex}{Path(item['path']).suffix.lower()}")
             created.append(Path(path))
             desktop_vault.write_encrypted_bytes(Path(path), raw)
             _write_file_owner(Path(path), user)
+            if schedule_id:
+                _write_record(Path(path + ".meta.json"), {
+                    "owner": {"user_id": str(user["id"])}, "automatic_schedule_id": schedule_id,
+                })
         else:
             raise HTTPException(status_code=400, detail="Choose a local file or protected vault input")
         _, table = _reusable_workflow_input(path, user, item.get("sheet_name"))
@@ -4498,6 +4542,8 @@ def _remove_automatic_schedule_inputs(paths):
 
 
 def _automatic_next_due(record, now):
+    if record.get("calendar"):
+        return workflow_calendar.upcoming(record["calendar"], now, 1)[0].isoformat()
     due = datetime.fromisoformat(record["next_due"])
     interval = timedelta(days=record["interval_days"])
     return (due + interval * ((now - due) // interval + 1)).isoformat()
@@ -4518,6 +4564,17 @@ def inspect_automatic_workflow_folder(spec: AutomaticScheduleFolderSpec, request
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+@app.post("/desktop/reusable-workflows/automatic-schedules/calendar-preview")
+def preview_automatic_workflow_calendar(spec: AutomaticScheduleCalendarSpec, request: Request):
+    _reusable_workflow_user(request)
+    try:
+        times = workflow_calendar.upcoming(spec.calendar, datetime.now(timezone.utc))
+        zone = ZoneInfo(spec.calendar["timezone"])
+        return {"upcoming": [item.astimezone(zone).isoformat() for item in times]}
+    except workflow_calendar.CalendarError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 @app.post("/desktop/reusable-workflows/automatic-schedules")
 def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSpec, request: Request):
     user = _reusable_workflow_user(request)
@@ -4526,7 +4583,7 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
     workflow = _reusable_workflow_record(spec.workflow_id, user)
     if workflow.get("status") != "approved":
         raise HTTPException(status_code=400, detail="Choose an approved workflow version")
-    if spec.interval_days not in {1, 7, 30}:
+    if spec.calendar is None and spec.interval_days not in {1, 7, 30}:
         raise HTTPException(status_code=400, detail="Choose a supported interval")
     if spec.delivery_format not in {"plaintext", "encrypted_zip"} or (spec.delivery_format == "encrypted_zip" and not spec.output_folder):
         raise HTTPException(status_code=400, detail="Choose a local folder for encrypted ZIP delivery")
@@ -4546,21 +4603,46 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         raise HTTPException(status_code=400, detail="Explicitly choose to remember the passphrase")
     if spec.first_due.tzinfo is None or spec.first_due.utcoffset() is None:
         raise HTTPException(status_code=400, detail="Schedule time must include a time zone")
-    due = spec.first_due.astimezone(timezone.utc)
-    if due <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=400, detail="Choose a future schedule time")
+    if spec.calendar is None:
+        due = spec.first_due.astimezone(timezone.utc)
+        if due <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="Choose a future schedule time")
+    else:
+        try:
+            due = workflow_calendar.upcoming(spec.calendar, datetime.now(timezone.utc), 1)[0]
+        except workflow_calendar.CalendarError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     inputs = [item.model_dump() if hasattr(item, "model_dump") else item.dict() for item in spec.inputs]
     if len(inputs) != len(_workflow_templates(workflow)) + 1:
         raise HTTPException(status_code=400, detail="Choose one input for each saved join stage")
+    if spec.warn_unmatched_joins and not _workflow_templates(workflow):
+        raise HTTPException(status_code=400, detail="Relationship warnings require a saved join")
+    if spec.freshness_hours is not None and not any(item["kind"] in {"local", "folder"} for item in inputs):
+        raise HTTPException(status_code=400, detail="Freshness alerts require a local file or folder input")
+    if spec.freshness_hours is not None and not 1 <= spec.freshness_hours <= 8760:
+        raise HTTPException(status_code=400, detail="Freshness must be between 1 and 8760 hours")
     created = []
     folder_identity = None
     try:
+        if any(item["kind"] == "folder" for item in inputs) and inputs[0]["kind"] != "folder":
+            raise HTTPException(status_code=400, detail="Choose a main input folder when a join input uses a folder")
+        validation_inputs = []
+        for item in inputs:
+            if item["kind"] == "folder":
+                identity = workflow_schedule_files.folder_identity(item["path"])
+                if not item.get("folder_identity") or item["folder_identity"] != identity:
+                    raise workflow_schedule_files.ScheduleFileError("Choose and verify each input folder.")
+                if not item.get("sample_path"):
+                    raise HTTPException(status_code=400, detail="Upload a sample for each folder input")
+                validation_inputs.append({**item, "kind": "vault", "path": item["sample_path"]})
+            else:
+                validation_inputs.append(item)
         if spec.output_folder:
             folder_identity = workflow_schedule_files.folder_identity(spec.output_folder)
             if not spec.output_folder_identity or folder_identity != spec.output_folder_identity:
                 raise workflow_schedule_files.ScheduleFileError("The chosen folder needs confirmation or has changed; choose it again.")
-        paths, columns = _automatic_schedule_inputs(inputs, user, created)
-        preview = _automatic_schedule_review(workflow, inputs, paths, spec.column_mapping, request)
+        paths, columns = _automatic_schedule_inputs(validation_inputs, user, created)
+        preview = _automatic_schedule_review(workflow, validation_inputs, paths, spec.column_mapping, request)
         extras = [preview["extra_columns"]] + [
             [column for column in columns[index + 1] if column not in template["expected_columns"]]
             for index, template in enumerate(_workflow_templates(workflow))
@@ -4589,6 +4671,14 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         "output_folder": spec.output_folder or None, "delivery_format": spec.delivery_format, "interval_days": spec.interval_days,
         "next_due": due.isoformat(), "state": "active", "last_result": None,
     }
+    if spec.warn_unmatched_joins:
+        record["warn_unmatched_joins"] = True
+    if spec.freshness_hours is not None:
+        record["freshness_hours"] = spec.freshness_hours
+    if spec.calendar is not None:
+        record["calendar"] = spec.calendar
+    if any(item["kind"] == "folder" for item in inputs):
+        record["folder_ledger"] = {}
     if workflow.get("branch_graph"):
         record["delivery_outputs"] = spec.delivery_outputs
     if folder_identity is not None:
@@ -4632,20 +4722,31 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
     user = _reusable_workflow_user(request)
     path, record = _automatic_schedule_record(schedule_id, user)
     if action == "remove":
+        if record["state"] == "running":
+            raise HTTPException(status_code=409, detail="A running schedule cannot be removed")
         _delete_record(path)
         return {"removed": True}
     if action in {"remember-passphrase", "forget-passphrase"}:
         if record.get("delivery_format") != "encrypted_zip" or record["state"] == "running":
             raise HTTPException(status_code=409, detail="Passphrases can only be changed for an idle encrypted ZIP schedule")
         if action == "remember-passphrase":
-            if not spec or not spec.confirm or not _valid_encrypted_zip_password(spec.passphrase.get_secret_value()):
+            if not spec or not spec.confirm or spec.passphrase is None or not _valid_encrypted_zip_password(spec.passphrase.get_secret_value()):
                 raise HTTPException(status_code=400, detail="Confirm a passphrase of at least 20 characters")
             record["zip_passphrase"] = spec.passphrase.get_secret_value()
         else:
             record.pop("zip_passphrase", None)
+    elif action in {"enable-notifications", "disable-notifications"}:
+        if action == "enable-notifications":
+            if not spec or not spec.confirm:
+                raise HTTPException(status_code=400, detail="Confirm Windows notifications for this schedule")
+            record["windows_notifications"] = True
+        else:
+            record.pop("windows_notifications", None)
     elif action == "pause" and record["state"] == "active":
         record["state"] = "paused"
     elif action == "resume" and record["state"] == "paused":
+        if record.get("folder_inflight"):
+            raise HTTPException(status_code=409, detail="Resolve the interrupted folder input before resuming")
         workflow = _reusable_workflow_record(record["workflow_id"], user)
         if workflow.get("status") != "approved":
             raise HTTPException(status_code=409, detail="Restore the approved workflow version before resuming")
@@ -4657,7 +4758,17 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
             except workflow_schedule_files.ScheduleFileError as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
         record["state"] = "active"
+    elif action in {"mark-processed", "retry-input"} and record["state"] == "paused" and record.get("folder_inflight"):
+        if not spec or not spec.confirm:
+            raise HTTPException(status_code=400, detail="Confirm the reconciliation choice")
+        inflight = record.pop("folder_inflight")
+        if action == "mark-processed":
+            record["folder_ledger"][inflight["key"]] = inflight["signature"]
+        else:
+            record["folder_ledger"].pop(inflight["key"], None)
     elif action == "skip" and record["state"] == "paused":
+        if record.get("folder_inflight"):
+            raise HTTPException(status_code=409, detail="Resolve the interrupted folder input before skipping")
         now = datetime.now(timezone.utc)
         if datetime.fromisoformat(record["next_due"]) > now:
             raise HTTPException(status_code=400, detail="There is no due occurrence to skip")
@@ -4673,13 +4784,75 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
     return {"schedule": _public_automatic_schedule(record)}
 
 
+_automatic_tick_lock = threading.Lock()
+_automatic_freshness_cursor = 0
+
+
 @app.post("/desktop/reusable-workflows/automatic-schedules/tick")
 def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticScheduleTickSpec] = None):
+    if not _automatic_tick_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="An automatic schedule check is already running")
+    try:
+        return _run_due_automatic_workflow(request, spec)
+    finally:
+        _automatic_tick_lock.release()
+
+
+def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticScheduleTickSpec] = None):
+    global _automatic_freshness_cursor
     user = _reusable_workflow_user(request)
     now = datetime.now(timezone.utc)
     records = _automatic_schedules(user)
     interrupted = next((item for item in records if item["state"] == "running"), None)
     if interrupted:
+        inflight = interrupted.get("folder_inflight")
+        if inflight and inflight.get("recovery_protocol") == 1:
+            run_id = inflight.get("run_id")
+            if run_id is None:
+                interrupted.pop("folder_inflight")
+                interrupted["state"] = "active"
+                interrupted["last_result"] = {
+                    "status": "recovered", "at": now.isoformat(),
+                    "message": "The input was interrupted before execution began; it will be checked again.",
+                }
+                _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                return {"schedule": _public_automatic_schedule(interrupted)}
+            if re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id) and not interrupted.get("output_folder"):
+                history_path = HISTORY_DIR / f"{run_id}.json"
+                if desktop_vault.exists(history_path):
+                    run = _read_record(history_path)
+                    if (run.get("type") == "reusable_workflow_run" and _record_is_owned(run, user)
+                            and run.get("automatic_schedule_id") == interrupted["id"]
+                            and run.get("workflow_id") == interrupted["workflow_id"]
+                            and run.get("status") == "completed"):
+                        output = Path(run["output_path"]) if run.get("output_path") else OUTPUTS_DIR / f"{run_id}.branchpack"
+                        expected = [OUTPUTS_DIR / f"{run_id}{suffix}" for suffix in (".csv", ".xlsx", ".branchpack")]
+                        if (output in expected and desktop_vault.exists(output)
+                                and isinstance(run.get("output_sha256"), str)
+                                and re.fullmatch(r"[0-9a-f]{64}", run["output_sha256"])):
+                            try:
+                                output_hash = hashlib.sha256(desktop_vault.read_bytes(output)).hexdigest()
+                            except (OSError, desktop_vault.DesktopVaultError):
+                                logger.exception("Could not verify an interrupted workflow output")
+                            else:
+                                if not secrets.compare_digest(output_hash, run["output_sha256"]):
+                                    interrupted["state"] = "paused"
+                                    interrupted["last_result"] = {
+                                        "status": "interrupted", "at": now.isoformat(),
+                                        "message": "The stored output does not match the recorded run; inspect history before resuming.",
+                                    }
+                                    _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                                    return {"schedule": _public_automatic_schedule(interrupted)}
+                                interrupted["folder_ledger"][inflight["key"]] = inflight["signature"]
+                                interrupted.pop("folder_inflight")
+                                interrupted["state"] = "active"
+                                interrupted["last_result"] = {
+                                    "status": "recovered", "at": now.isoformat(), "run_id": run_id,
+                                    "input_name": inflight["name"],
+                                    "message": "A completed vault output was verified; the input will not be rerun.",
+                                }
+                                _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                                return {"schedule": _public_automatic_schedule(interrupted)}
         interrupted["state"] = "paused"
         interrupted["last_result"] = {
             "status": "interrupted", "at": now.isoformat(),
@@ -4690,6 +4863,20 @@ def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedul
     record = next((item for item in records if item["state"] == "active"
                    and datetime.fromisoformat(item["next_due"]) <= now), None)
     if record is None:
+        monitored = [item for item in records if item["state"] == "active" and item.get("freshness_hours") is not None]
+        if monitored:
+            item = monitored[_automatic_freshness_cursor % len(monitored)]
+            _automatic_freshness_cursor += 1
+            issues = workflow_folder_inputs.freshness_issues(item["inputs"], now.timestamp(), item["freshness_hours"])
+            previous = item.get("freshness_alert", {}).get("issues", [])
+            if issues != previous:
+                if issues:
+                    item["freshness_alert"] = {"at": now.isoformat(), "issues": issues}
+                else:
+                    item.pop("freshness_alert", None)
+                _write_record(RECIPES_DIR / f"{item['id']}.json", item)
+                return {"schedule": _public_automatic_schedule(item),
+                        "freshness_event": "warning" if issues else "resolved"}
         return {"schedule": None}
     path = RECIPES_DIR / f"{record['id']}.json"
     if record.get("output_folder"):
@@ -4718,17 +4905,47 @@ def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedul
     record["last_started"] = now.isoformat()
     _write_record(path, record)
     created = []
+    candidate = None
     try:
         workflow = _reusable_workflow_record(record["workflow_id"], user)
         if workflow.get("status") != "approved":
             raise HTTPException(status_code=409, detail="The scheduled workflow version is no longer approved")
         inputs = record["inputs"]
-        paths, columns = _automatic_schedule_inputs(inputs, user, created)
+        if "folder_ledger" in record:
+            try:
+                candidate, present = workflow_folder_inputs.next_changed(
+                    inputs, record["folder_ledger"],
+                    lambda item: _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0],
+                )
+            except workflow_folder_inputs.FolderWaiting as error:
+                record["state"] = "active"
+                record["last_result"] = {"status": "waiting", "at": datetime.now(timezone.utc).isoformat(), "message": str(error)}
+                _write_record(path, record)
+                return {"schedule": _public_automatic_schedule(record)}
+            if candidate is None:
+                record["folder_ledger"] = {key: value for key, value in record["folder_ledger"].items() if key in present}
+                record["next_due"] = _automatic_next_due(record, datetime.now(timezone.utc))
+                record["state"] = "active"
+                record["last_result"] = {"status": "no_changes", "at": datetime.now(timezone.utc).isoformat()}
+                _write_record(path, record)
+                return {"schedule": _public_automatic_schedule(record)}
+            inputs = [{**item, "path": candidate["names"][index]} if item["kind"] == "folder" else item
+                      for index, item in enumerate(inputs)]
+            record["folder_inflight"] = {"key": candidate["key"], "signature": candidate["signature"], "recovery_protocol": 1,
+                                         "name": Path(candidate["names"][0]).name}
+            _write_record(path, record)
+        paths, columns = _automatic_schedule_inputs(
+            inputs, user, created, candidate["contents"] if candidate else None, record["id"],
+        )
         if columns != record["input_columns"]:
             raise HTTPException(status_code=409, detail="Input columns changed; review and recreate the schedule")
         preview = _automatic_schedule_review(workflow, inputs, paths, record["column_mapping"], request)
         scheduled_review = jwt.decode(preview["review_token"], _reusable_workflow_key(), algorithms=["HS256"])
         scheduled_review["automatic_schedule_id"] = record["id"]
+        if candidate:
+            scheduled_review["automatic_input_names"] = [Path(name).name for name in candidate["names"]]
+            record["folder_inflight"]["run_id"] = scheduled_review["run_id"]
+            _write_record(path, record)
         response = run_reusable_workflow(workflow["id"], ReusableWorkflowRunSpec(
             review_token=jwt.encode(scheduled_review, _reusable_workflow_key(), algorithm="HS256"),
             confirm=True, accept_quality_failures=False,
@@ -4737,11 +4954,30 @@ def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedul
         run = payload["run"]
         record["last_result"] = {"status": run["status"], "at": datetime.now(timezone.utc).isoformat(),
                                  "run_id": run["id"]}
+        if candidate:
+            record["last_result"]["input_name"] = Path(candidate["names"][0]).name
+        if run["status"] == "completed" and record.get("warn_unmatched_joins"):
+            unmatched = sum(step.get("unmatched_rows", 0) for step in run.get("steps", [])
+                            if step.get("action") == "join")
+            if unmatched:
+                record["last_result"]["status"] = "relationship_warning"
+                record["last_result"]["message"] = (
+                    f"{unmatched} join-stage row(s) had no match; inspect the run history."
+                )
+                record["last_relationship_warning"] = {
+                    "run_id": run["id"], "at": record["last_result"]["at"], "unmatched_rows": unmatched,
+                }
+            else:
+                record.pop("last_relationship_warning", None)
         if run["status"] != "completed":
             record["state"] = "paused"
             record["last_result"]["message"] = "The run was stopped by data-quality rules; review the run before resuming."
         else:
-            record["next_due"] = _automatic_next_due(record, datetime.now(timezone.utc))
+            if candidate:
+                record["folder_ledger"][candidate["key"]] = candidate["signature"]
+                _write_record(path, record)
+            else:
+                record["next_due"] = _automatic_next_due(record, datetime.now(timezone.utc))
             record["state"] = "active"
             if record.get("output_folder"):
                 try:
@@ -4788,6 +5024,8 @@ def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedul
         message = error.detail if isinstance(error, HTTPException) and isinstance(error.detail, str) else str(error)
         record["state"] = "paused"
         record["last_result"] = {"status": "failed", "at": datetime.now(timezone.utc).isoformat(), "message": message}
+    if candidate and record["state"] == "active":
+        record.pop("folder_inflight", None)
     _write_record(path, record)
     return {"schedule": _public_automatic_schedule(record)}
 
@@ -4840,6 +5078,92 @@ def delete_reusable_workflow_run(run_id: str, spec: ReusableWorkflowApprovalSpec
     except (OSError, desktop_vault.DesktopVaultError) as error:
         logger.exception("Could not delete workflow run and output")
         raise HTTPException(status_code=500, detail="Deletion was incomplete; some output files may have been removed. Retry deletion.") from error
+    return {"deleted": True}
+
+
+def _automatic_retention_candidates(spec, user):
+    _, schedule = _automatic_schedule_record(spec.schedule_id, user)
+    if spec.mode not in {"age", "count"} or not 1 <= spec.value <= 10000:
+        raise HTTPException(status_code=400, detail="Choose a positive retention age or count")
+    try:
+        records = []
+        for root, pattern in ((RECIPES_DIR, "*.json"), (HISTORY_DIR, "*.json"), (INSPECTIONS_DIR, "*.json"),
+                              (UPLOAD_DIR, "*.meta.json"), (OUTPUTS_DIR, "*.meta.json")):
+            for path in _record_files(root, pattern):
+                records.append((path, read_inspection(path) if root == INSPECTIONS_DIR else _read_record(path)))
+        for path in _record_files(UPLOAD_DIR, "*.json"):
+            if not path.name.endswith(".meta.json") and desktop_vault.exists(path.with_suffix(".csv")):
+                records.append((path, _read_record(path)))
+        runs = [(path, value) for path, value in records
+                if path.parent == Path(HISTORY_DIR) and isinstance(value, dict) and value.get("type") == "reusable_workflow_run"
+                and value.get("status") == "completed" and value.get("automatic_schedule_id") == spec.schedule_id
+                and _record_is_owned(value, user)]
+        snapshots = []
+        for path, value in records:
+            match = re.fullmatch(r"(workflowinput_[0-9a-f]{32}\.(?:csv|tsv|json|parquet|xlsx))\.meta\.json", path.name)
+            if (path.parent == Path(UPLOAD_DIR) and match and isinstance(value, dict) and value.get("automatic_schedule_id") == spec.schedule_id
+                    and _record_is_owned(value, user)):
+                source = path.with_name(match.group(1))
+                if desktop_vault.exists(source):
+                    snapshots.append((source, path, value))
+        runs.sort(key=lambda item: item[1]["started_at"], reverse=True)
+        snapshots.sort(key=lambda item: _record_mtime(item[0]), reverse=True)
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=spec.value) if spec.mode == "age" else None
+        texts = [(path, json.dumps(value, ensure_ascii=False).casefold()) for path, value in records]
+        candidates = []
+        for index, (path, run) in enumerate(runs):
+            started = datetime.fromisoformat(run["started_at"])
+            if not (started <= cutoff if cutoff else index >= spec.value):
+                continue
+            reason = None
+            if any(run["id"].casefold() in text for other, text in texts if other != path):
+                reason = "Referenced by another saved record."
+            candidates.append({"kind": "run", "identifier": run["id"], "at": run["started_at"], "blocked": reason})
+        for index, (source, metadata_path, metadata) in enumerate(snapshots):
+            created = datetime.fromtimestamp(_record_mtime(source), timezone.utc)
+            if not (created <= cutoff if cutoff else index >= spec.value):
+                continue
+            reason = None
+            if schedule["state"] == "running" or schedule.get("folder_inflight"):
+                reason = "The schedule has an active or unresolved input."
+            elif metadata.get("review_protected_until") and datetime.fromisoformat(metadata["review_protected_until"]) > now:
+                reason = "A recent workflow review may still use this snapshot."
+            elif any(source.name.casefold() in text for other, text in texts if other != metadata_path):
+                reason = "Referenced by another saved record."
+            candidates.append({"kind": "snapshot", "identifier": source.name, "at": created.isoformat(), "blocked": reason})
+        return candidates
+    except (OSError, ValueError, TypeError, KeyError, desktop_vault.DesktopVaultError, InspectionProtectionError) as error:
+        logger.exception("Could not check automatic schedule retention")
+        raise HTTPException(status_code=500, detail="Could not safely check retention references") from error
+
+
+@app.post("/desktop/reusable-workflows/retention/preview")
+def preview_automatic_retention(spec: AutomaticScheduleRetentionSpec, request: Request):
+    return {"candidates": _automatic_retention_candidates(spec, _reusable_workflow_user(request))}
+
+
+@app.post("/desktop/reusable-workflows/retention/remove")
+def remove_automatic_retention_candidate(spec: AutomaticScheduleRetentionRemoveSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm deletion of this item")
+    candidates = _automatic_retention_candidates(spec, user)
+    candidate = next((item for item in candidates if item["kind"] == spec.kind and item["identifier"] == spec.identifier), None)
+    if not candidate or candidate["blocked"]:
+        raise HTTPException(status_code=409, detail="This item is no longer eligible for retention cleanup")
+    if spec.kind == "run":
+        return delete_reusable_workflow_run(spec.identifier, ReusableWorkflowApprovalSpec(confirm=True), request)
+    source = UPLOAD_DIR / spec.identifier
+    metadata = source.with_name(source.name + ".meta.json")
+    if any(path.is_symlink() or desktop_vault.encrypted_path(path).is_symlink() for path in (source, metadata)):
+        raise HTTPException(status_code=409, detail="Snapshot files are redirected; deletion was not started")
+    try:
+        desktop_vault.delete(source)
+        desktop_vault.delete(metadata)
+    except (OSError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not remove the protected input snapshot")
+        raise HTTPException(status_code=500, detail="Snapshot deletion was incomplete; inspect storage before retrying") from error
     return {"deleted": True}
 
 
