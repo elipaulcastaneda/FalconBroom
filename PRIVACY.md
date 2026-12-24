@@ -19,8 +19,15 @@ Consent & PII
   remain historically unverified. Ordinary downloaded exports, other logs and
   configured audit exports can be plaintext. Other
   data and temporary files may remain plaintext. See the draft notice for limits.
-- Workflow drafts for uploaded files are stored in that upload's `.meta.json` sidecar. Drafts can include the user's instruction, recipe JSON, and editor settings; they do not duplicate the uploaded file contents.
-- Deleting an upload through the app also deletes its metadata sidecar and saved workflow draft.
+- In the account-isolated local desktop, saved workflow drafts and checkpoints
+  are stored in the account's encrypted workspace. They can include instructions,
+  recipe JSON and editor settings. Older versions may have stored different
+  records or plaintext sidecars. Deleting an upload does not guarantee removal
+  of related workflow records, outputs, history or copies.
+- Automatic schedules may retain encrypted snapshots and output records in that
+  workspace. Retention cleanup is reviewed and confirmed item by item, not
+  automatic; originals, delivered files, backups and remnants remain. See the
+  draft notice for folder, SQLite, notification and large-worker details.
 - Before sharing the repository or a snapshot with partners, ensure consent records and PII are either:
   - replaced by synthetic records (preferred), or
   - removed entirely from the distribution.

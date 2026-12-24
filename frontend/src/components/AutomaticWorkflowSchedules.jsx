@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { BACKEND } from '../config'
+import { workflowOperations } from '../workflowOperations.mjs'
 
 function validatePassphrase(password, confirmation) {
   if (Array.from(password).length < 20 || new TextEncoder().encode(password).length > 1024) throw new Error('Use a passphrase of at least 20 characters and at most 1024 UTF-8 bytes.')
@@ -69,6 +70,83 @@ function RetentionReview({ schedule, request, jsonRequest, onRetentionChanged })
   </details>
 }
 
+function ReconciliationReview({ schedule, request, jsonRequest, onSchedulesChanged }) {
+  const [scope, setScope] = useState('file')
+  const [key, setKey] = useState('')
+  const [runs, setRuns] = useState([])
+  const [runId, setRunId] = useState('')
+  const [removeFile, setRemoveFile] = useState('')
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const ledger = schedule.reconciliation
+  const chosenScope = ledger?.scope || scope
+  const chosenKey = ledger?.key || key
+  const context = JSON.stringify([chosenScope, chosenKey, runId, removeFile])
+  const endpoint = `${BACKEND}/desktop/reusable-workflows/automatic-schedules/${encodeURIComponent(schedule.id)}/ledger`
+
+  async function loadRuns() {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/history`)
+      setRuns(result.history.filter(run => run.automatic_schedule_id === schedule.id && run.status === 'completed' && !run.output_manifest))
+    } catch (err) { setError(err.message || String(err)) } finally { setBusy(false) }
+  }
+
+  async function review() {
+    setBusy(true)
+    setError('')
+    setPreview(null)
+    try {
+      const result = await jsonRequest(request, `${endpoint}/preview`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope: chosenScope, key: chosenKey, run_id: runId || null, remove_file: removeFile || null }),
+      })
+      setPreview({ ...result, context })
+    } catch (err) { setError(err.message || String(err)) } finally { setBusy(false) }
+  }
+
+  async function commit() {
+    if (!window.confirm('Commit the previewed ledger changes? Original inputs and run outputs will not be modified.')) return
+    setBusy(true)
+    setError('')
+    try {
+      await jsonRequest(request, `${endpoint}/commit`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: preview.token, confirm: true }),
+      })
+      setPreview(null)
+      setRunId('')
+      setRemoveFile('')
+      onSchedulesChanged()
+    } catch (err) { setError(err.message || String(err)) } finally { setBusy(false) }
+  }
+
+  return <details>
+    <summary>Reconciliation ledger</summary>
+    <p>Compare a completed non-branched output to this schedule’s encrypted ledger. Changes are never committed automatically. Each file is a whole snapshot; removing a file requires explicit review. Limit: 200 inputs and 10,000 rows total. Output columns must remain identical.</p>
+    <label>Key column <input value={chosenKey} disabled={busy || !!ledger} onChange={event => setKey(event.target.value)} /></label>
+    <label>Key scope <select value={chosenScope} disabled={busy || !!ledger} onChange={event => setScope(event.target.value)}>
+      <option value="file">Unique within each input</option><option value="global">Unique across all inputs</option>
+    </select></label>
+    <p>The key and scope cannot be changed after the first commit. A global key cannot occur in two inputs; remove it from its previous input first.</p>
+    <button disabled={busy} onClick={loadRuns}>Load completed runs</button>
+    <label>Run <select value={runId} disabled={busy} onChange={event => { setRunId(event.target.value); setRemoveFile('') }}>
+      <option value="">Choose a run</option>{runs.map(run => <option key={run.id} value={run.id}>{run.id} · {new Date(run.finished_at).toLocaleString()} {run.automatic_input_names?.[0] || ''}</option>)}
+    </select></label>
+    {ledger?.files.length > 0 && <label>Or remove an input from the ledger <select value={removeFile} disabled={busy} onChange={event => { setRemoveFile(event.target.value); setRunId('') }}>
+      <option value="">Choose an input</option>{ledger.files.map(file => <option key={file} value={file}>{file}</option>)}
+    </select></label>}
+    <button disabled={busy || !chosenKey || (!runId && !removeFile)} onClick={review}>Preview ledger changes</button>
+    {error && <p role="alert">{error}</p>}
+    {preview?.context === context && <div>
+      <p>Input: {preview.file}. Added: {preview.counts.added_rows}; changed: {preview.counts.changed_rows}; removed: {preview.counts.removed_rows}; unchanged: {preview.counts.unchanged_rows}.</p>
+      <button disabled={busy} onClick={commit}>Commit after confirmation</button>
+    </div>}
+  </details>
+}
+
 export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases }) {
   const [schedules, setSchedules] = useState([])
   const [inputs, setInputs] = useState([])
@@ -92,8 +170,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const [rememberPassphrase, setRememberPassphrase] = useState(false)
   const [sessionPasswords, setSessionPasswords] = useState({})
   const [allowExtra, setAllowExtra] = useState(false)
+  const [largeCsvInputs, setLargeCsvInputs] = useState(false)
   const [warnUnmatched, setWarnUnmatched] = useState(false)
   const [freshnessHours, setFreshnessHours] = useState('')
+  const [incrementalKey, setIncrementalKey] = useState('')
+  const [overviewFilter, setOverviewFilter] = useState('all')
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -103,8 +184,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const calendar = { timezone: calendarZone.trim(), start_date: calendarDate, time: calendarTime, kind: calendarKind,
     ...(calendarKind === 'weekly' ? { weekdays } : { day: monthDay === 'last' ? 'last' : Number(monthDay) }) }
   const calendarContext = JSON.stringify(calendar)
-  const confirmationContext = JSON.stringify([workflow?.id, currentInputs, mapping, inputs, firstDue, interval, scheduleMode, calendarContext, delivery, folder, folderIdentity, deliveryFormat, deliveryOutputs, rememberPassphrase, allowExtra, warnUnmatched, freshnessHours])
+  const confirmationContext = JSON.stringify([workflow?.id, currentInputs, mapping, inputs, firstDue, interval, scheduleMode, calendarContext, delivery, folder, folderIdentity, deliveryFormat, deliveryOutputs, rememberPassphrase, allowExtra, largeCsvInputs, warnUnmatched, freshnessHours, incrementalKey])
   const confirmed = confirm === confirmationContext
+  const overview = workflowOperations(schedules)
+  const visibleSchedules = overview.entries.filter(entry =>
+    overviewFilter === 'all' || (overviewFilter === 'due' ? entry.overdue : entry[overviewFilter]))
 
   async function previewCalendar() {
     setBusy(true)
@@ -148,6 +232,23 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     }
   }
 
+  async function chooseSQLite(index) {
+    setBusy(true)
+    setError('')
+    try {
+      const path = await window.__TAURI_INTERNALS__.invoke('choose_workflow_sqlite_file')
+      if (!path) return
+      const { tables } = await jsonRequest(request, `${endpoint}/inspect-sqlite`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path }),
+      })
+      updateInput(index, { path, tables, tableName: '', sheet: '' })
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function chooseInputFolder(index) {
     setBusy(true)
     setError('')
@@ -182,7 +283,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         if (kind === 'folder' && (!selected.folderIdentity || !currentInputs[index]?.path)) {
           throw new Error(`Choose a folder and upload a sample for input ${index + 1}.`)
         }
+        if (kind === 'sqlite' && !selected.tableName) throw new Error(`Choose a SQLite table for input ${index + 1}.`)
         return { kind, path, sheet_name: (selected.sheet ?? currentInputs[index]?.sheet ?? '').trim() || null,
+          ...(kind === 'sqlite' ? { table_name: selected.tableName } : {}),
           ...(kind === 'folder' ? { folder_identity: selected.folderIdentity, sample_path: currentInputs[index].path } : {}) }
       })
       if (delivery && (!folder || !folderIdentity)) throw new Error('Choose and verify a local delivery folder.')
@@ -200,6 +303,8 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           first_due: due.toISOString(), interval_days: Number(interval), ...(scheduleMode === 'calendar' ? { calendar } : {}), output_folder: delivery ? folder : null,
           output_folder_identity: delivery ? folderIdentity : null,
           delivery_format: delivery ? deliveryFormat : 'plaintext', delivery_outputs: delivery ? deliveryOutputs : [], allow_extra_columns: allowExtra, warn_unmatched_joins: warnUnmatched && templates.length > 0,
+          large_csv_inputs: largeCsvInputs,
+          incremental_key: workflow.branch_graph ? null : incrementalKey.trim() || null,
           freshness_hours: freshnessHours ? Number(freshnessHours) : null, confirm: confirmed,
           ...(remember ? { remember_passphrase: true, passphrase: password } : {}) }),
       })
@@ -222,7 +327,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   }
 
   async function change(schedule, action) {
-    if (action === 'remove' && !window.confirm('Remove this automatic schedule? Run history, outputs and input snapshots remain. Its retention review will no longer be available.')) return
+    if (action === 'remove' && !window.confirm('Remove this automatic schedule and its reconciliation and change-report ledgers? Run history, outputs and input snapshots remain. Its retention review will no longer be available.')) return
     if (action === 'skip' && !window.confirm('Skip the due occurrence? The schedule will remain paused until you resume it.')) return
     if (action === 'mark-processed' && !window.confirm('Mark this input set as processed without running it again? Check history and delivery first; an unfinished run will not be retried.')) return
     if (action === 'retry-input' && !window.confirm('Retry this input set? If the interrupted run completed, this can produce duplicate outputs or deliveries. Check history first.')) return
@@ -312,6 +417,25 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     <h2>Automatic workflow schedules</h2>
     <p>Optional: an approved version runs only while this desktop app is open, you are signed in and online account verification succeeds. Missed times run once when available. A run already started may finish after sign-out. The saved version and selected column mappings do not change automatically.</p>
     <p>Exact files are read at their selected paths. Folder inputs are scanned only at scheduled checks; originals are never changed. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.</p>
+    {schedules.length > 0 && <div>
+      <h3>Operations overview</h3>
+      <p>{overview.due} due · {overview.upcoming} due within 7 days · {overview.paused} paused · {overview.attention} need attention or have warnings</p>
+      <p>Due dates show scheduled checks, not a count of waiting files. Warnings reflect the latest checks, not a guarantee of completeness.</p>
+      <label>Show <select value={overviewFilter} onChange={event => setOverviewFilter(event.target.value)}>
+        <option value="all">All schedules</option><option value="attention">Attention and warnings</option>
+        <option value="due">Due now</option><option value="upcoming">Due within 7 days</option>
+      </select></label>
+      {visibleSchedules.length
+        ? <ul>{visibleSchedules.map(({ schedule: item, overdue }) => <li key={item.id}>
+          <a href={`#automatic-schedule-${item.id}`}>{item.workflow_name} · version {item.workflow_version}</a>
+          {' — '}{item.state}; {item.state === 'active' ? (overdue ? 'due since' : 'next check') : 'scheduled time'} {new Date(item.next_due).toLocaleString()}
+          {item.folder_pending ? '; input needs review' : ''}{item.freshness_alert ? '; freshness warning' : ''}{item.last_relationship_warning ? '; relationship warning' : ''}
+          {item.last_result?.quality_warnings ? `; ${item.last_result.quality_warnings} quality warning(s)` : ''}
+          {item.last_result ? `; last: ${item.last_result.status} at ${new Date(item.last_result.at).toLocaleString()}` : ''}
+          {item.last_result?.message ? ` — ${item.last_result.message}` : ''}
+        </li>)}</ul> : <p>No schedules match this view.</p>}
+    </div>}
+    <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain. Optional Windows notifications use a generic message that Windows may retain after sign-out.</p>
     {workflow?.status === 'approved' ? <div>
       <p>Configure {workflow.name}, version {workflow.version}. Column mappings use the choices above; other columns must match by name.</p>
       <p>Only joins saved in this approved version are included; unsaved manual joins are not scheduled.</p>
@@ -326,19 +450,27 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
               <option value="vault">Use the uploaded vault input above</option>
               <option value="local">Use an exact local file</option>
               <option value="folder">Scan a local folder</option>
+              <option value="sqlite">Read a SQLite table</option>
             </select>
           </label>
           {kind === 'local' && <button disabled={busy} onClick={() => chooseInput(index)}>Choose local file</button>}
+          {kind === 'sqlite' && <div>
+            <button disabled={busy} onClick={() => chooseSQLite(index)}>Choose SQLite database</button>
+            <label>Table <select value={selected.tableName || ''} disabled={busy} onChange={event => updateInput(index, { tableName: event.target.value })}>
+              <option value="">Choose a table</option>{(selected.tables || []).map(table => <option key={table} value={table}>{table}</option>)}
+            </select></label>
+            <p>Reads the entire selected table in a consistent read-only transaction. Views, virtual tables, generated columns and BLOBs are unsupported; SQLite may use its normal shared-memory file for a live WAL database.</p>
+          </div>}
           {kind === 'folder' && <div>
             <button disabled={busy} onClick={() => chooseInputFolder(index)}>Choose input folder</button>
             <p>Upload an example for this input above to validate its columns: {currentInputs[index]?.path || 'no example uploaded'}.</p>
             {selected.folderIdentity && <p>Volume: {selected.folderIdentity.volume}; folder ID: {selected.folderIdentity.file_id}.</p>}
           </div>}
           <p>{path || (kind === 'vault' ? 'Upload this input above first.' : 'No local file selected.')}</p>
-          <label>Worksheet name for XLSX (if needed)
+          {kind !== 'sqlite' && <label>Worksheet name for XLSX (if needed)
             <input value={selected.sheet ?? currentInputs[index]?.sheet ?? ''} disabled={busy}
               onChange={event => updateInput(index, { sheet: event.target.value })} />
-          </label>
+          </label>}
         </fieldset>
       })}
       <p>Folder joins require a main input folder. Matching uses the same filename without extension, ignoring case. Existing files are included; new or changed matched sets run separately. Files modified within 60 seconds wait; this cannot guarantee another application has finished writing. Missing or ambiguous matches pause the schedule. Subfolders are not scanned.</p>
@@ -371,7 +503,13 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         )}</ul>}
       </fieldset>}
       <label><input type="checkbox" checked={allowExtra} disabled={busy} onChange={event => { setAllowExtra(event.target.checked); setConfirm(false) }} /> Allow additional input columns to appear in the output</label>
+      <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow large scheduled CSV/TSV inputs up to 100 MiB</label>
+      {largeCsvInputs && <p>One local file or folder only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. Output remains limited to 20 MiB; inputs are limited to 100,000 rows, 200 columns, one million cells and 1 MiB of CSV headers. Memory requirements increase with input size; the worker is limited to 256 MiB and the vault needs 512 MiB of free space. Input is plaintext in memory and local pipes; the worker is not a security sandbox. Other formats retain their existing limits.</p>}
       {templates.length > 0 && <label><input type="checkbox" checked={warnUnmatched} disabled={busy} onChange={event => setWarnUnmatched(event.target.checked)} /> Warn when saved joins contain rows with no matching key</label>}
+      {!workflow.branch_graph && <div>
+        <label>Output key for a change report (optional) <input value={incrementalKey} disabled={busy} onChange={event => setIncrementalKey(event.target.value)} /></label>
+        <p>Each successful run keeps its full output and reports added, changed, removed and unchanged rows compared with the previous output for the same input. Keys must be unique and nonempty. Comparisons use cell text values, not workbook formatting or metadata; formula cells in the selected output sheet are unsupported. The encrypted comparison ledger supports up to 200 inputs and 10,000 rows total; removing a file from a folder is not reported as row deletion. A failed report pauses delivery for review.</p>
+      </div>}
       <label>Warn when a local input has not changed for this many hours (optional)
         <input type="number" min="1" max="8760" step="1" value={freshnessHours} disabled={busy} onChange={event => setFreshnessHours(event.target.value)} />
       </label>
@@ -424,7 +562,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
     {!schedules.length && <p>No automatic schedules.</p>}
-    {schedules.map(schedule => <div className="history-item" key={schedule.id}>
+    {schedules.map(schedule => <div className="history-item" id={`automatic-schedule-${schedule.id}`} key={schedule.id}>
       <div>
         <strong>{schedule.workflow_name}</strong> · version {schedule.workflow_version} · {schedule.state}
         <div>Schedule ID: {schedule.id}</div>
@@ -436,10 +574,13 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           {' '}at {schedule.calendar.time} ({schedule.calendar.timezone})
         </div>}
         {schedule.last_skipped && <div>Last skipped: {new Date(schedule.last_skipped).toLocaleString()}</div>}
-        {schedule.inputs.map((input, index) => <div key={index}>Input {index + 1}: {input.kind === 'local' ? 'local file' : input.kind === 'folder' ? 'local folder' : 'vault input'} {input.path}{input.sheet_name ? `, sheet ${input.sheet_name}` : ''}</div>)}
+        {schedule.inputs.map((input, index) => <div key={index}>Input {index + 1}: {input.kind === 'local' ? 'local file' : input.kind === 'folder' ? 'local folder' : input.kind === 'sqlite' ? 'SQLite database' : 'vault input'} {input.path}{input.sheet_name ? `, sheet ${input.sheet_name}` : ''}{input.table_name ? `, table ${input.table_name}` : ''}</div>)}
         {schedule.folder_pending && <div role="alert">Input requiring review: {schedule.folder_pending.name}{schedule.folder_pending.run_id ? `; run ID ${schedule.folder_pending.run_id}` : '; no run ID was recorded'}. Check run history and any delivery before choosing how to reconcile.</div>}
         {schedule.freshness_hours && <div>Freshness threshold: {schedule.freshness_hours} hours (local inputs only).</div>}
+        {schedule.large_csv_inputs && <div>Large CSV/TSV mode: input up to 100 MiB; output up to 20 MiB.</div>}
+        {schedule.incremental_key && <div>Change report key: {schedule.incremental_key}</div>}
         {schedule.freshness_alert && <div role="alert">Input freshness warning: {schedule.freshness_alert.issues.map(issue => `input ${issue.input}: ${issue.status.replaceAll('_', ' ')}`).join('; ')}.</div>}
+        <ReconciliationReview schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} />
         <div>Windows notifications: {schedule.windows_notifications ? 'on' : 'off'}.
           <button disabled={busy} onClick={() => change(schedule, schedule.windows_notifications ? 'disable-notifications' : 'enable-notifications')}>
             {schedule.windows_notifications ? 'Turn off Windows notifications' : 'Turn on Windows notifications'}
@@ -476,8 +617,12 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             onSchedulesChanged()
           }}>Forget session passphrase</button>}
         </div>}
-        {schedule.last_result && <div role={['failed', 'blocked', 'interrupted', 'delivery_failed', 'passphrase_required', 'folder_reauthorization_required', 'relationship_warning'].includes(schedule.last_result.status) ? 'alert' : 'status'}>
+        {schedule.last_result && <div role={['failed', 'blocked', 'interrupted', 'delivery_failed', 'change_report_failed', 'passphrase_required', 'folder_reauthorization_required', 'relationship_warning'].includes(schedule.last_result.status) ? 'alert' : 'status'}>
           Last result: {schedule.last_result.status}{schedule.last_result.message ? ` — ${schedule.last_result.message}` : ''}{schedule.last_result.input_name ? `; input ${schedule.last_result.input_name}` : ''}{schedule.last_result.run_id ? ` (${schedule.last_result.run_id})` : ''}{schedule.last_result.delivery_path ? `; saved to ${schedule.last_result.delivery_path}` : ''}
+        </div>}
+        {schedule.last_result?.quality_warnings > 0 && <div role="alert">{schedule.last_result.quality_warnings} quality warning(s); inspect the run history for details.</div>}
+        {schedule.last_result?.change_report && <div>
+          Latest change report for {schedule.last_result.change_report.input}: {schedule.last_result.change_report.counts.added_rows} added, {schedule.last_result.change_report.counts.changed_rows} changed, {schedule.last_result.change_report.counts.removed_rows} removed, {schedule.last_result.change_report.counts.unchanged_rows} unchanged.
         </div>}
         <RetentionReview schedule={schedule} request={request} jsonRequest={jsonRequest} onRetentionChanged={onRetentionChanged} />
       </div>
@@ -485,7 +630,8 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.state === 'active' && <button disabled={busy} onClick={() => change(schedule, 'pause')}>Pause</button>}
         {schedule.state === 'paused' && !schedule.folder_pending && <button disabled={busy} onClick={() => change(schedule, 'resume')}>Resume</button>}
         {schedule.state === 'paused' && schedule.folder_pending && <>
-          <button disabled={busy} onClick={() => change(schedule, 'mark-processed')}>Mark input processed</button>
+          {!schedule.incremental_key && <button disabled={busy} onClick={() => change(schedule, 'mark-processed')}>Mark input processed</button>}
+          {schedule.incremental_key && <span>Review history, then retry to keep the change-report baseline consistent.</span>}
           <button disabled={busy} onClick={() => change(schedule, 'retry-input')}>Retry input after review</button>
         </>}
         {schedule.state === 'paused' && schedule.output_folder && <button disabled={busy} onClick={() => reauthorizeFolder(schedule)}>Choose and authorize delivery folder</button>}

@@ -70,7 +70,7 @@ from .ingest import convert_uploaded_file, generate_plain_language_suggestions
 from .step_catalog import TEMPLATE_ACTIONS, parse_instruction, parse_machine_template
 from .ingest import _google_drive_access_token
 from .recipe_schema import Recipe
-from . import strict_workflow, strict_workbook, strict_transforms, workflow_quality, workflow_suggestions, workflow_test_cases, workflow_schedule_files, workflow_folder_inputs, workflow_graph, workflow_calendar
+from . import strict_workflow, strict_workbook, strict_transforms, workflow_quality, workflow_suggestions, workflow_test_cases, workflow_schedule_files, workflow_folder_inputs, workflow_graph, workflow_calendar, workflow_reconciliation, workflow_sqlite, workflow_large_inputs, workflow_financial_matching
 from typing import Optional, Any, List
 import jwt
 try:
@@ -2613,6 +2613,11 @@ class ReusableWorkflowQualitySpec(BaseModel):
     main_sheet_name: Optional[str] = None
 
 
+class ReusableWorkflowFinancialMatchSpec(BaseModel):
+    stage: StrictInt
+    rule: Optional[dict] = None
+
+
 class ReusableWorkflowCompareSpec(BaseModel):
     run_id: str
     other_run_id: str
@@ -2694,6 +2699,7 @@ class ReusableWorkflowAutomaticInputSpec(BaseModel):
     sheet_name: Optional[str] = None
     sample_path: Optional[str] = None
     folder_identity: Optional[dict[str, str]] = None
+    table_name: Optional[str] = None
 
 
 class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
@@ -2709,8 +2715,10 @@ class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
     remember_passphrase: bool = False
     passphrase: Optional[SecretStr] = None
     allow_extra_columns: bool = False
+    large_csv_inputs: bool = False
     warn_unmatched_joins: bool = False
     freshness_hours: Optional[StrictInt] = None
+    incremental_key: Optional[str] = None
     delivery_outputs: list[str] = Field(default_factory=list)
     confirm: bool = False
 
@@ -2747,6 +2755,10 @@ class AutomaticScheduleCalendarSpec(BaseModel):
     calendar: dict
 
 
+class AutomaticScheduleSQLiteSpec(BaseModel):
+    path: str
+
+
 class AutomaticScheduleRetentionSpec(BaseModel):
     schedule_id: str
     mode: str
@@ -2756,6 +2768,18 @@ class AutomaticScheduleRetentionSpec(BaseModel):
 class AutomaticScheduleRetentionRemoveSpec(AutomaticScheduleRetentionSpec):
     kind: str
     identifier: str
+    confirm: bool = False
+
+
+class AutomaticLedgerPreviewSpec(BaseModel):
+    scope: str
+    key: str
+    run_id: Optional[str] = None
+    remove_file: Optional[str] = None
+
+
+class AutomaticLedgerCommitSpec(BaseModel):
+    token: str
     confirm: bool = False
 
 
@@ -2792,16 +2816,20 @@ def _reusable_workflow_record(workflow_id: str, user: dict):
     return record
 
 
-def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[str] = None, *, sheets_only: bool = False, roots=None):
+def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[str] = None, *, sheets_only: bool = False, roots=None, allow_large_csv: bool = False):
     source = _require_owned_file(source_path, user, roots=roots)
     if source.suffix.lower() not in {".csv", ".tsv", ".xlsx", ".json", ".parquet"}:
         raise HTTPException(status_code=400, detail="Choose a supported CSV, TSV, XLSX, JSON or Parquet file")
     encrypted = desktop_vault.encrypted_path(source)
     if source.exists() or not encrypted.is_file() or encrypted.is_symlink():
         raise HTTPException(status_code=409, detail="The input is not protected by the desktop vault")
-    if encrypted.stat().st_size > 21 * 1024 * 1024:
+    large_csv = allow_large_csv and source.suffix.lower() in {".csv", ".tsv"}
+    max_bytes = workflow_large_inputs.MAX_INPUT_BYTES if large_csv else 20 * 1024 * 1024
+    if encrypted.stat().st_size > max_bytes + 1024 * 1024:
         raise HTTPException(status_code=413, detail="The input file exceeds the supported size")
     try:
+        if large_csv:
+            workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], encrypted.stat().st_size)
         raw = desktop_vault.read_bytes(source)
         if source.suffix.lower() == ".xlsx":
             table = strict_workbook.list_sheets(raw) if sheets_only else strict_workbook.read_xlsx(raw, sheet_name)
@@ -2813,7 +2841,9 @@ def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[
             elif source.suffix.lower() == ".parquet":
                 table = strict_workflow.read_parquet(raw)
             else:
-                table = strict_workflow.read_csv(raw, delimiter="\t" if source.suffix.lower() == ".tsv" else ",")
+                delimiter = "\t" if source.suffix.lower() == ".tsv" else ","
+                table = (workflow_large_inputs.inspect(raw, delimiter) if large_csv
+                         else strict_workflow.read_csv(raw, delimiter=delimiter))
         return raw, table
     except strict_workflow.WorkflowValidationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -2884,6 +2914,11 @@ def _reusable_workflow_preview(record: dict, table, column_mapping: dict[str, st
     mapped_columns = [reverse.get(column, column) for column in table.columns]
     if len(set(mapped_columns)) != len(mapped_columns):
         raise HTTPException(status_code=400, detail="Column mapping would create duplicate output names")
+    if isinstance(table, workflow_large_inputs.WorkerTable):
+        try:
+            return workflow_large_inputs.transform(table, expected, column_mapping, record["steps"])
+        except strict_workflow.WorkflowValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     mapped = strict_workflow.WorkflowTable(columns=mapped_columns, rows=table.rows, row_ids=table.row_ids,
                                            column_ids=table.column_ids, structural_edits=table.structural_edits)
     try:
@@ -2939,6 +2974,44 @@ def _workflow_final_columns(steps, expected_columns, templates, post_steps=None)
     except strict_workflow.WorkflowValidationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return left.columns
+
+
+def _validate_workflow_financial_matches(record):
+    matches = record.get("financial_matches") or []
+    templates = _workflow_templates(record)
+    if not isinstance(matches, list) or len(matches) > len(templates):
+        raise HTTPException(status_code=400, detail="Choose at most one financial check per saved join.")
+    by_stage = {}
+    for item in matches:
+        if (not isinstance(item, dict) or set(item) != {"stage", "rule"}
+                or isinstance(item["stage"], bool) or not isinstance(item["stage"], int)
+                or not 1 <= item["stage"] <= len(templates) or item["stage"] in by_stage):
+            raise HTTPException(status_code=400, detail="Choose a distinct saved join for each financial check.")
+        by_stage[item["stage"]] = item["rule"]
+    try:
+        left = strict_workflow.WorkflowTable(strict_workflow.output_columns(record["steps"], record["expected_columns"]), [])
+        normalized = []
+        for index, template in enumerate(templates):
+            right = strict_workflow.WorkflowTable(template.get("output_columns", template["expected_columns"]), [])
+            if index + 1 in by_stage:
+                rule = workflow_financial_matching.validate(by_stage[index + 1], left.columns, right.columns)
+                normalized.append({"stage": index + 1, "rule": rule})
+            left = _reusable_workflow_join(left, right, template, index)[0]
+        return normalized
+    except strict_workflow.WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+def _financial_match_findings(record, index, left, right, template):
+    match = next((item for item in record.get("financial_matches", []) if item["stage"] == index + 1), None)
+    if not match:
+        return []
+    try:
+        return [{**finding, "input_index": index + 2} for finding in workflow_financial_matching.evaluate(
+            match["rule"], left, right, template["left_key"], template["right_key"],
+        )]
+    except strict_workflow.WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 def _next_workflow_version(base, user):
@@ -3225,6 +3298,9 @@ def create_reusable_workflow(spec: ReusableWorkflowSpec, request: Request):
         record["join_template"] = join_template
         if additional_templates:
             record["additional_join_templates"] = additional_templates
+    if spec.base_workflow_id and base.get("financial_matches"):
+        record["financial_matches"] = base["financial_matches"]
+        record["financial_matches"] = _validate_workflow_financial_matches(record)
     if quality_rules:
         record["quality_rules"] = quality_rules
     if post_steps:
@@ -3266,6 +3342,8 @@ def approve_reusable_workflow(workflow_id: str, spec: ReusableWorkflowApprovalSp
     record = _reusable_workflow_record(workflow_id, user)
     if record.get("status") != "draft":
         raise HTTPException(status_code=409, detail="This workflow version is already approved")
+    if record.get("financial_matches"):
+        _validate_workflow_financial_matches(record)
     record["status"] = "approved"
     record["approved_at"] = datetime.now(timezone.utc).isoformat()
     _write_record(RECIPES_DIR / f"{workflow_id}.json", record)
@@ -3412,6 +3490,7 @@ def run_reusable_workflow_test_case(workflow_id: str, case_id: str, request: Req
             if is_xlsx:
                 output = strict_workflow.text_table(output)
         anchors = {"main": strict_workflow.text_table(output)} if graph else {}
+        financial_findings = []
         for index, (template, fixture) in enumerate(zip(templates, case["join_inputs"])):
             right_raw, right = workflow_test_cases.read_fixture(fixture)
             budget.add(right, len(right_raw), input_stage=True)
@@ -3422,6 +3501,7 @@ def run_reusable_workflow_test_case(workflow_id: str, case_id: str, request: Req
             if template.get("input_workflow"):
                 right, _ = _reusable_workflow_preview(template["input_workflow"], right, {})
                 budget.add(right, len(strict_workflow.write_csv(right)))
+            financial_findings.extend(_financial_match_findings(workflow, index, output, right, template))
             if graph:
                 anchors[f"input{index + 2}"] = strict_workflow.text_table(right)
             output, joined = _reusable_workflow_join(output, right, template, index)
@@ -3431,7 +3511,7 @@ def run_reusable_workflow_test_case(workflow_id: str, case_id: str, request: Req
         if workflow.get("post_steps") and templates:
             output, _ = strict_workflow.apply_steps(output, workflow["post_steps"])
             budget.add(output, len(strict_workflow.write_csv(output)))
-        findings = _quality_findings(workflow, output, workbook_content, sheet)
+        findings = financial_findings + _quality_findings(workflow, output, workbook_content, sheet)
         if graph:
             anchors["result"] = strict_workflow.text_table(output)
             actual_outputs, _ = workflow_graph.execute(graph, anchors, budget)
@@ -3516,6 +3596,9 @@ def save_reusable_join_version(workflow_id: str, spec: ReusableWorkflowJoinChain
     }
     if len(templates) > 1:
         record["additional_join_templates"] = templates[1:]
+    if base.get("financial_matches"):
+        record["financial_matches"] = base["financial_matches"]
+        record["financial_matches"] = _validate_workflow_financial_matches(record)
     if base.get("sheet_steps"):
         record["sheet_steps"] = base["sheet_steps"]
     if base.get("sheet_quality_rules"):
@@ -3575,6 +3658,27 @@ def save_reusable_sheet_version(workflow_id: str, spec: ReusableWorkflowSheetVer
     record.pop("approved_at", None)
     record.pop("previous_status", None)
     _write_record(RECIPES_DIR / f"{new_id}.json", record)
+    return {"workflow": record}
+
+
+@app.post("/desktop/reusable-workflows/{workflow_id}/save-financial-match-version")
+def save_reusable_financial_match_version(workflow_id: str, spec: ReusableWorkflowFinancialMatchSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    base = _reusable_workflow_record(workflow_id, user)
+    if base.get("status") != "approved":
+        raise HTTPException(status_code=400, detail="Choose an approved workflow version")
+    if not 1 <= spec.stage <= len(_workflow_templates(base)):
+        raise HTTPException(status_code=400, detail="Choose a saved join stage")
+    matches = [item for item in base.get("financial_matches", []) if item["stage"] != spec.stage]
+    if spec.rule is not None:
+        matches.append({"stage": spec.stage, "rule": spec.rule})
+    record = {**base, "id": f"workflow_{uuid4().hex}", "version": _next_workflow_version(base, user),
+              "status": "draft", "created_at": datetime.now(timezone.utc).isoformat(),
+              "financial_matches": matches}
+    record.pop("approved_at", None)
+    record.pop("previous_status", None)
+    record["financial_matches"] = _validate_workflow_financial_matches(record)
+    _write_record(RECIPES_DIR / f"{record['id']}.json", record)
     return {"workflow": record}
 
 
@@ -3902,11 +4006,15 @@ def delete_reusable_workflow(workflow_id: str, spec: ReusableWorkflowApprovalSpe
 
 @app.post("/desktop/reusable-workflows/{workflow_id}/review")
 def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec, request: Request):
+    return _review_reusable_workflow(workflow_id, spec, request)
+
+
+def _review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec, request: Request, *, allow_large_csv=False):
     user = _reusable_workflow_user(request)
     record = _reusable_workflow_record(workflow_id, user)
     if record.get("status") != "approved":
         raise HTTPException(status_code=403, detail="Approve this workflow version before reviewing a run")
-    raw, table = _reusable_workflow_input(spec.source_path, user, spec.sheet_name)
+    raw, table = _reusable_workflow_input(spec.source_path, user, spec.sheet_name, allow_large_csv=allow_large_csv)
     if (record.get("sheet_steps") or record.get("sheet_quality_rules")) and Path(spec.source_path).suffix.lower() != ".xlsx":
         raise HTTPException(status_code=400, detail="This workflow needs an XLSX workbook for its additional worksheets")
     if Path(spec.source_path).suffix.lower() == ".xlsx":
@@ -3915,6 +4023,11 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
         except strict_workflow.WorkflowValidationError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     output, results = _reusable_workflow_preview(record, table, spec.column_mapping)
+    if allow_large_csv and not isinstance(output, workflow_large_inputs.WorkerTable):
+        try:
+            workflow_large_inputs.validate_output(output)
+        except strict_workflow.WorkflowValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     formula_count = calculated_formula_count = 0
     formula_values = {}
     uncalculated_formulas = []
@@ -3954,6 +4067,7 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
     if templates and len(stages) != len(templates):
         raise HTTPException(status_code=400, detail="Provide all inputs required by the approved join chain")
     joins = []
+    financial_findings = []
     join_input_previews = []
     budget = _WorkflowChainBudget()
     if stages:
@@ -3984,6 +4098,7 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
                     "before": _reusable_workflow_preview_rows(before_input.rows[:5]),
                     "after": _reusable_workflow_preview_rows(right_table.rows[:5]),
                 })
+            financial_findings.extend(_financial_match_findings(record, index, output, right_table, stage_template))
         if graph:
             anchors[f"input{index + 2}"] = strict_workflow.text_table(right_table)
         join = {
@@ -4007,7 +4122,7 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
         budget.add(output, len(strict_workflow.write_csv(output)))
         results.extend(post_results)
     join = joins[0] if joins else None
-    findings = _quality_findings(record, output, workbook_preview, spec.sheet_name)
+    findings = financial_findings + _quality_findings(record, output, workbook_preview, spec.sheet_name)
     manifest = None
     if graph:
         try:
@@ -4057,8 +4172,8 @@ def review_reusable_workflow(workflow_id: str, spec: ReusableWorkflowReviewSpec,
         "output_columns": output.columns,
         "input_rows": len(table.rows),
         "output_rows": len(output.rows),
-        "before": _reusable_workflow_preview_rows(table.rows[:5]),
-        "after": _reusable_workflow_preview_rows(output.rows[:5], formula_values if not join else None),
+        "before": None if isinstance(table, workflow_large_inputs.WorkerTable) else _reusable_workflow_preview_rows(table.rows[:5]),
+        "after": None if isinstance(output, workflow_large_inputs.WorkerTable) else _reusable_workflow_preview_rows(output.rows[:5], formula_values if not join else None),
         "steps": results,
         "formula_count": formula_count,
         "calculated_formula_count": calculated_formula_count,
@@ -4128,13 +4243,22 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
     if record.get("status") != "approved":
         raise HTTPException(status_code=403, detail="The workflow version is not approved")
     schedule_id = review.get("automatic_schedule_id")
+    allow_large_csv = False
     if schedule_id is not None:
         if not isinstance(schedule_id, str):
             raise HTTPException(status_code=400, detail="Invalid automatic schedule")
         _, schedule = _automatic_schedule_record(schedule_id, user)
         if schedule.get("state") != "running" or schedule.get("workflow_id") != workflow_id:
             raise HTTPException(status_code=409, detail="The automatic schedule is not running")
-    raw, table = _reusable_workflow_input(source_path, user, sheet_name)
+        allow_large_csv = schedule.get("large_csv_inputs") is True
+        if allow_large_csv:
+            try:
+                workflow_large_inputs.validate_workflow(record, schedule["inputs"])
+            except strict_workflow.WorkflowValidationError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+            if join is not None or additional_joins or Path(source_path).suffix.lower() not in {".csv", ".tsv"}:
+                raise HTTPException(status_code=400, detail="Invalid large CSV schedule review")
+    raw, table = _reusable_workflow_input(source_path, user, sheet_name, allow_large_csv=allow_large_csv)
     if hashlib.sha256(raw).hexdigest() != review.get("sha256"):
         raise HTTPException(status_code=409, detail="The input changed after review; review it again")
     if not isinstance(additional_joins, list) or (additional_joins and join is None):
@@ -4198,6 +4322,8 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
         if is_xlsx:
             strict_workbook.validate_xlsx_steps(record["steps"], raw)
         output, results = _reusable_workflow_preview(record, table, mapping)
+        if allow_large_csv and not isinstance(output, workflow_large_inputs.WorkerTable):
+            workflow_large_inputs.validate_output(output)
         workbook_content = None
         if is_xlsx:
             workbook_content, sheet_results, _ = _apply_workbook_sheets(
@@ -4208,6 +4334,7 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
         if is_xlsx and joins:
             output = strict_workflow.text_table(output)
         anchors = {"main": strict_workflow.text_table(output)} if graph else {}
+        financial_findings = []
         for index, (stage, right_table) in enumerate(zip(joins, right_tables)):
             templates = _workflow_templates(record)
             input_workflow = templates[index].get("input_workflow") if templates else None
@@ -4215,6 +4342,8 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
                 right_table, input_results = _reusable_workflow_preview(input_workflow, right_table, {})
                 budget.add(right_table, len(strict_workflow.write_csv(right_table)))
                 results.extend({**result, "input_index": index + 2} for result in input_results)
+            if templates:
+                financial_findings.extend(_financial_match_findings(record, index, output, right_table, templates[index]))
             if graph:
                 anchors[f"input{index + 2}"] = strict_workflow.text_table(right_table)
             output, join_result = _reusable_workflow_join(output, right_table, stage, index)
@@ -4226,8 +4355,9 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
             output, post_results = strict_workflow.apply_steps(output, record["post_steps"])
             budget.add(output, len(strict_workflow.write_csv(output)))
             results.extend(post_results)
-        content = workbook_content if is_xlsx and not joins else strict_workflow.write_csv(output)
-        findings = _quality_findings(record, output, workbook_content, sheet_name)
+        content = (output.content if isinstance(output, workflow_large_inputs.WorkerTable)
+                   else workbook_content if is_xlsx and not joins else strict_workflow.write_csv(output))
+        findings = financial_findings + _quality_findings(record, output, workbook_content, sheet_name)
         manifest = None
         if graph:
             anchors["result"] = strict_workflow.text_table(output)
@@ -4484,21 +4614,36 @@ def _automatic_schedules(user):
 
 def _public_automatic_schedule(record):
     inflight = record.get("folder_inflight")
+    ledger = record.get("reconciliation_ledger")
     return {
-        **{key: value for key, value in record.items() if key not in {"zip_passphrase", "folder_ledger", "folder_inflight"}},
+        **{key: value for key, value in record.items() if key not in {"zip_passphrase", "folder_ledger", "folder_inflight", "reconciliation_ledger", "incremental_ledger"}},
         "folder_pending": {"name": inflight["name"], "run_id": inflight.get("run_id")} if inflight else None,
         "passphrase_remembered": "zip_passphrase" in record,
+        "reconciliation": ({"scope": ledger["scope"], "key": ledger["key"], "files": sorted(ledger["files"])}
+                           if ledger else None),
     }
 
 
-def _automatic_schedule_inputs(inputs, user, created, contents=None, schedule_id=None):
+def _automatic_schedule_inputs(inputs, user, created, contents=None, schedule_id=None, *, allow_large_csv=False):
     paths, columns = [], []
     for item in inputs:
+        if allow_large_csv and item["kind"] != "vault" and Path(item["path"]).suffix.lower() not in {".csv", ".tsv"}:
+            raise HTTPException(status_code=400, detail="Large schedules accept CSV or TSV files only")
         if item["kind"] == "vault":
             path = item["path"]
-        elif item["kind"] in {"local", "folder"}:
-            raw = contents[len(paths)] if contents is not None else workflow_schedule_files.read_input(item["path"])
-            path = str(UPLOAD_DIR / f"workflowinput_{uuid4().hex}{Path(item['path']).suffix.lower()}")
+        elif item["kind"] in {"local", "folder", "sqlite"}:
+            if contents is not None:
+                raw = contents[len(paths)]
+            elif item["kind"] == "sqlite":
+                raw = workflow_sqlite.snapshot(item["path"], item.get("table_name"))
+            else:
+                raw = workflow_schedule_files.read_input(
+                    item["path"], allow_large_csv=allow_large_csv,
+                    resource_check=(lambda size: workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], size))
+                    if allow_large_csv else None,
+                )
+            suffix = ".csv" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower()
+            path = str(UPLOAD_DIR / f"workflowinput_{uuid4().hex}{suffix}")
             created.append(Path(path))
             desktop_vault.write_encrypted_bytes(Path(path), raw)
             _write_file_owner(Path(path), user)
@@ -4508,13 +4653,13 @@ def _automatic_schedule_inputs(inputs, user, created, contents=None, schedule_id
                 })
         else:
             raise HTTPException(status_code=400, detail="Choose a local file or protected vault input")
-        _, table = _reusable_workflow_input(path, user, item.get("sheet_name"))
+        _, table = _reusable_workflow_input(path, user, item.get("sheet_name"), allow_large_csv=allow_large_csv)
         paths.append(path)
         columns.append(table.columns)
     return paths, columns
 
 
-def _automatic_schedule_review(workflow, inputs, paths, mapping, request):
+def _automatic_schedule_review(workflow, inputs, paths, mapping, request, *, allow_large_csv=False):
     templates = _workflow_templates(workflow)
     if len(inputs) != len(templates) + 1:
         raise HTTPException(status_code=400, detail="Choose one input for each saved join stage")
@@ -4525,10 +4670,10 @@ def _automatic_schedule_review(workflow, inputs, paths, mapping, request):
         )
         for index, template in enumerate(templates)
     ]
-    return review_reusable_workflow(workflow["id"], ReusableWorkflowReviewSpec(
+    return _review_reusable_workflow(workflow["id"], ReusableWorkflowReviewSpec(
         source_path=paths[0], column_mapping=mapping, sheet_name=inputs[0].get("sheet_name"),
         join=stages[0] if stages else None, additional_joins=stages[1:],
-    ), request)
+    ), request, allow_large_csv=allow_large_csv)
 
 
 def _remove_automatic_schedule_inputs(paths):
@@ -4560,6 +4705,15 @@ def inspect_automatic_workflow_folder(spec: AutomaticScheduleFolderSpec, request
     _reusable_workflow_user(request)
     try:
         return {"identity": workflow_schedule_files.folder_identity(spec.output_folder)}
+    except workflow_schedule_files.ScheduleFileError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/inspect-sqlite")
+def inspect_automatic_workflow_sqlite(spec: AutomaticScheduleSQLiteSpec, request: Request):
+    _reusable_workflow_user(request)
+    try:
+        return {"tables": workflow_sqlite.list_tables(spec.path)}
     except workflow_schedule_files.ScheduleFileError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -4613,6 +4767,15 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         except workflow_calendar.CalendarError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
     inputs = [item.model_dump() if hasattr(item, "model_dump") else item.dict() for item in spec.inputs]
+    if spec.large_csv_inputs:
+        try:
+            workflow_large_inputs.validate_workflow(workflow, inputs)
+            workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR])
+        except strict_workflow.WorkflowValidationError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except OSError as error:
+            logger.exception("Could not check resources for a large automatic schedule")
+            raise HTTPException(status_code=500, detail="Could not check resources for a large automatic schedule") from error
     if len(inputs) != len(_workflow_templates(workflow)) + 1:
         raise HTTPException(status_code=400, detail="Choose one input for each saved join stage")
     if spec.warn_unmatched_joins and not _workflow_templates(workflow):
@@ -4621,6 +4784,8 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         raise HTTPException(status_code=400, detail="Freshness alerts require a local file or folder input")
     if spec.freshness_hours is not None and not 1 <= spec.freshness_hours <= 8760:
         raise HTTPException(status_code=400, detail="Freshness must be between 1 and 8760 hours")
+    if spec.incremental_key is not None and (not spec.incremental_key.strip() or len(spec.incremental_key) > 200 or workflow.get("branch_graph")):
+        raise HTTPException(status_code=400, detail="Choose a valid output key for a non-branched workflow")
     created = []
     folder_identity = None
     try:
@@ -4628,6 +4793,8 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
             raise HTTPException(status_code=400, detail="Choose a main input folder when a join input uses a folder")
         validation_inputs = []
         for item in inputs:
+            if item["kind"] == "sqlite" and (not item.get("table_name") or item.get("sheet_name")):
+                raise HTTPException(status_code=400, detail="Choose a SQLite table without a worksheet name")
             if item["kind"] == "folder":
                 identity = workflow_schedule_files.folder_identity(item["path"])
                 if not item.get("folder_identity") or item["folder_identity"] != identity:
@@ -4641,8 +4808,10 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
             folder_identity = workflow_schedule_files.folder_identity(spec.output_folder)
             if not spec.output_folder_identity or folder_identity != spec.output_folder_identity:
                 raise workflow_schedule_files.ScheduleFileError("The chosen folder needs confirmation or has changed; choose it again.")
-        paths, columns = _automatic_schedule_inputs(validation_inputs, user, created)
-        preview = _automatic_schedule_review(workflow, validation_inputs, paths, spec.column_mapping, request)
+        paths, columns = _automatic_schedule_inputs(validation_inputs, user, created, allow_large_csv=spec.large_csv_inputs)
+        preview = _automatic_schedule_review(workflow, validation_inputs, paths, spec.column_mapping, request, allow_large_csv=spec.large_csv_inputs)
+        if spec.incremental_key is not None and spec.incremental_key not in preview["output_columns"]:
+            raise HTTPException(status_code=400, detail="The change-report key must be an output column")
         extras = [preview["extra_columns"]] + [
             [column for column in columns[index + 1] if column not in template["expected_columns"]]
             for index, template in enumerate(_workflow_templates(workflow))
@@ -4673,6 +4842,10 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
     }
     if spec.warn_unmatched_joins:
         record["warn_unmatched_joins"] = True
+    if spec.large_csv_inputs:
+        record["large_csv_inputs"] = True
+    if spec.incremental_key is not None:
+        record["incremental_key"] = spec.incremental_key
     if spec.freshness_hours is not None:
         record["freshness_hours"] = spec.freshness_hours
     if spec.calendar is not None:
@@ -4715,6 +4888,86 @@ def reauthorize_automatic_workflow_folder(schedule_id: str, spec: AutomaticSched
         logger.exception("Could not save authorized schedule destination")
         raise HTTPException(status_code=500, detail="Could not save the authorized delivery folder") from error
     return {"schedule": _public_automatic_schedule(record)}
+
+
+def _automatic_ledger_proposal(schedule, spec, user):
+    ledger = schedule.get("reconciliation_ledger")
+    if bool(spec.run_id) == bool(spec.remove_file):
+        raise HTTPException(status_code=400, detail="Choose a completed run or a ledger input to remove")
+    output_hash = None
+    table = None
+    if spec.run_id:
+        if not re.fullmatch(r"workflowrun_[0-9a-f]{32}", spec.run_id):
+            raise HTTPException(status_code=404, detail="Run not found")
+        _, run = _owned_record(HISTORY_DIR, spec.run_id, user)
+        if (run.get("type") != "reusable_workflow_run" or run.get("status") != "completed"
+                or run.get("automatic_schedule_id") != schedule["id"] or run.get("output_manifest")):
+            raise HTTPException(status_code=400, detail="Choose a completed, non-branched run from this schedule")
+        output = run.get("output_path")
+        if not isinstance(output, str) or Path(output) not in [OUTPUTS_DIR / f"{spec.run_id}{suffix}" for suffix in (".csv", ".xlsx")]:
+            raise HTTPException(status_code=409, detail="The run output is unavailable")
+        raw, table = _reusable_workflow_input(output, user, run.get("sheet_name") if output.endswith(".xlsx") else None, roots=(OUTPUTS_DIR,))
+        output_hash = hashlib.sha256(raw).hexdigest()
+        if not isinstance(run.get("output_sha256"), str) or not secrets.compare_digest(run["output_sha256"], output_hash):
+            raise HTTPException(status_code=409, detail="The run output cannot be verified")
+        names = run.get("automatic_input_names")
+        if schedule["inputs"][0]["kind"] == "folder":
+            if not isinstance(names, list) or not names or not isinstance(names[0], str) or Path(names[0]).name != names[0]:
+                raise HTTPException(status_code=409, detail="The run has no verified folder input name")
+            file_id = Path(names[0]).stem
+        else:
+            file_id = "single input"
+    else:
+        file_id = spec.remove_file
+    try:
+        updated, counts = workflow_reconciliation.preview(ledger, spec.scope, spec.key, file_id, table)
+    except strict_workflow.WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return updated, counts, file_id.casefold(), output_hash
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/ledger/preview")
+def preview_automatic_ledger(schedule_id: str, spec: AutomaticLedgerPreviewSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    _, schedule = _automatic_schedule_record(schedule_id, user)
+    _, counts, file_id, output_hash = _automatic_ledger_proposal(schedule, spec, user)
+    now = datetime.now(timezone.utc)
+    token = jwt.encode({
+        "sub": str(user["id"]), "purpose": "automatic_ledger", "schedule_id": schedule_id,
+        "scope": spec.scope, "key": spec.key, "run_id": spec.run_id, "remove_file": spec.remove_file,
+        "revision": (schedule.get("reconciliation_ledger") or {}).get("revision"), "output_hash": output_hash,
+        "iat": now, "exp": now + timedelta(minutes=10),
+    }, _reusable_workflow_key(), algorithm="HS256")
+    return {"counts": counts, "file": file_id, "token": token}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/ledger/commit")
+def commit_automatic_ledger(schedule_id: str, spec: AutomaticLedgerCommitSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm the reconciliation changes")
+    try:
+        review = jwt.decode(spec.token, _reusable_workflow_key(), algorithms=["HS256"],
+                            options={"require": ["sub", "purpose", "schedule_id", "iat", "exp"]})
+    except jwt.InvalidTokenError as error:
+        raise HTTPException(status_code=400, detail="Reconciliation preview expired or is invalid") from error
+    if review.get("sub") != str(user["id"]) or review.get("purpose") != "automatic_ledger" or review.get("schedule_id") != schedule_id:
+        raise HTTPException(status_code=404, detail="Reconciliation preview not found")
+    path, schedule = _automatic_schedule_record(schedule_id, user)
+    if review.get("revision") != (schedule.get("reconciliation_ledger") or {}).get("revision"):
+        raise HTTPException(status_code=409, detail="The ledger changed; preview again")
+    try:
+        proposal = AutomaticLedgerPreviewSpec(scope=review["scope"], key=review["key"],
+                                             run_id=review.get("run_id"), remove_file=review.get("remove_file"))
+    except (KeyError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="Invalid reconciliation preview") from error
+    updated, _, _, output_hash = _automatic_ledger_proposal(schedule, proposal, user)
+    if output_hash != review.get("output_hash"):
+        raise HTTPException(status_code=409, detail="The run output changed; preview again")
+    updated["revision"] = uuid4().hex
+    schedule["reconciliation_ledger"] = updated
+    _write_record(path, schedule)
+    return {"schedule": _public_automatic_schedule(schedule)}
 
 
 @app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/{action}")
@@ -4761,6 +5014,8 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
     elif action in {"mark-processed", "retry-input"} and record["state"] == "paused" and record.get("folder_inflight"):
         if not spec or not spec.confirm:
             raise HTTPException(status_code=400, detail="Confirm the reconciliation choice")
+        if action == "mark-processed" and record.get("incremental_key"):
+            raise HTTPException(status_code=409, detail="Change-report inputs must be retried after review to keep their baseline consistent")
         inflight = record.pop("folder_inflight")
         if action == "mark-processed":
             record["folder_ledger"][inflight["key"]] = inflight["signature"]
@@ -4817,7 +5072,8 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                 }
                 _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
                 return {"schedule": _public_automatic_schedule(interrupted)}
-            if re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id) and not interrupted.get("output_folder"):
+            if (re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id)
+                    and not interrupted.get("output_folder") and not interrupted.get("incremental_key")):
                 history_path = HISTORY_DIR / f"{run_id}.json"
                 if desktop_vault.exists(history_path):
                     run = _read_record(history_path)
@@ -4860,8 +5116,9 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         }
         _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
         return {"schedule": _public_automatic_schedule(interrupted)}
-    record = next((item for item in records if item["state"] == "active"
-                   and datetime.fromisoformat(item["next_due"]) <= now), None)
+    due = [item for item in records if item["state"] == "active"
+           and datetime.fromisoformat(item["next_due"]) <= now]
+    record = min(due, key=lambda item: (item.get("last_checked", ""), item["next_due"], item["id"])) if due else None
     if record is None:
         monitored = [item for item in records if item["state"] == "active" and item.get("freshness_hours") is not None]
         if monitored:
@@ -4879,6 +5136,7 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                         "freshness_event": "warning" if issues else "resolved"}
         return {"schedule": None}
     path = RECIPES_DIR / f"{record['id']}.json"
+    record["last_checked"] = now.isoformat()
     if record.get("output_folder"):
         try:
             identity = workflow_schedule_files.folder_identity(record["output_folder"])
@@ -4911,11 +5169,24 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         if workflow.get("status") != "approved":
             raise HTTPException(status_code=409, detail="The scheduled workflow version is no longer approved")
         inputs = record["inputs"]
+        large_csv = record.get("large_csv_inputs") is True
+        if large_csv:
+            try:
+                workflow_large_inputs.validate_workflow(workflow, inputs)
+                workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR])
+            except strict_workflow.WorkflowValidationError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         if "folder_ledger" in record:
             try:
                 candidate, present = workflow_folder_inputs.next_changed(
                     inputs, record["folder_ledger"],
-                    lambda item: _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0],
+                    lambda item: (workflow_sqlite.snapshot(item["path"], item.get("table_name"))
+                                  if item["kind"] == "sqlite"
+                                  else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
+                    allow_large_csv=large_csv,
+                    resource_check=(lambda size: workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], size))
+                    if large_csv else None,
+                    after_key=record.get("folder_cursor"),
                 )
             except workflow_folder_inputs.FolderWaiting as error:
                 record["state"] = "active"
@@ -4933,13 +5204,20 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                       for index, item in enumerate(inputs)]
             record["folder_inflight"] = {"key": candidate["key"], "signature": candidate["signature"], "recovery_protocol": 1,
                                          "name": Path(candidate["names"][0]).name}
+            record["folder_cursor"] = candidate["key"]
             _write_record(path, record)
         paths, columns = _automatic_schedule_inputs(
             inputs, user, created, candidate["contents"] if candidate else None, record["id"],
+            allow_large_csv=large_csv,
         )
         if columns != record["input_columns"]:
             raise HTTPException(status_code=409, detail="Input columns changed; review and recreate the schedule")
-        preview = _automatic_schedule_review(workflow, inputs, paths, record["column_mapping"], request)
+        preview = _automatic_schedule_review(workflow, inputs, paths, record["column_mapping"], request, allow_large_csv=large_csv)
+        if large_csv:
+            try:
+                workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR])
+            except strict_workflow.WorkflowValidationError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
         scheduled_review = jwt.decode(preview["review_token"], _reusable_workflow_key(), algorithms=["HS256"])
         scheduled_review["automatic_schedule_id"] = record["id"]
         if candidate:
@@ -4954,8 +5232,34 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         run = payload["run"]
         record["last_result"] = {"status": run["status"], "at": datetime.now(timezone.utc).isoformat(),
                                  "run_id": run["id"]}
+        warning_count = sum(finding.get("severity") == "warn" for finding in run.get("quality_findings", []))
+        if warning_count:
+            record["last_result"]["quality_warnings"] = warning_count
         if candidate:
             record["last_result"]["input_name"] = Path(candidate["names"][0]).name
+        if run["status"] == "completed" and record.get("incremental_key"):
+            try:
+                _, output_table = _reusable_workflow_input(
+                    run["output_path"], user, run.get("sheet_name"), roots=(OUTPUTS_DIR,),
+                )
+                ledger, counts = workflow_reconciliation.preview(
+                    record.get("incremental_ledger"), "file", record["incremental_key"],
+                    candidate["key"] if candidate else "single input", output_table,
+                )
+                report = {"key": record["incremental_key"], "counts": counts,
+                          "input": candidate["key"] if candidate else "single input"}
+                run["change_report"] = report
+                _write_record(HISTORY_DIR / f"{run['id']}.json", run)
+                record["incremental_ledger"] = ledger
+                record["last_result"]["change_report"] = report
+            except (HTTPException, strict_workflow.WorkflowValidationError, OSError, desktop_vault.DesktopVaultError) as error:
+                logger.warning("Could not create automatic workflow change report: %s", error)
+                record["state"] = "paused"
+                record["last_result"]["status"] = "change_report_failed"
+                reason = f": {error}" if isinstance(error, strict_workflow.WorkflowValidationError) else "."
+                record["last_result"]["message"] = f"The output was created, but its change report failed{reason} Inspect history before retrying."
+                _write_record(path, record)
+                return {"schedule": _public_automatic_schedule(record)}
         if run["status"] == "completed" and record.get("warn_unmatched_joins"):
             unmatched = sum(step.get("unmatched_rows", 0) for step in run.get("steps", [])
                             if step.get("action") == "join")

@@ -13,15 +13,10 @@ These instructions concern development from source, not installation of the rele
 
 ## Local development
 
-Development notes for Tauri:
-
-- The backend listens on a HTTP port. For Tauri development use a dedicated dev port (3005) to avoid conflicts with other apps. The backend can be started with:
-
-```bash
-python -m uvicorn fbroom.main:app --reload --port 3005
-```
-
-- The Tauri frontend should be configured during dev to call `http://127.0.0.1:3005` for API requests.
+Tauri starts a local backend on a dynamically selected loopback port and uses
+a per-launch desktop secret. It uses a bundled sidecar if present beside the
+app, otherwise a source-mode Python backend. The Vite development server uses
+`http://127.0.0.1:1421`, as configured in `src-tauri/tauri.conf.json`.
 
 ## Quick test and helper scripts
 
@@ -51,17 +46,9 @@ Usage (PowerShell):
 
 If the default dev port `3009` is already in use on your system, change the `PORT` env var in the script or pass a different port explicitly (for example `3010`).
 
-Running the packaged Tauri app against a specific backend port
-
-When launching the packaged native app you can point it at a backend running on a non-default port by setting the `FALCONBROOM_BACKEND_URL` environment variable before starting the native executable. Example (PowerShell):
-
-```powershell
-$env:FALCONBROOM_BACKEND_URL='http://127.0.0.1:3010'
-$env:RUST_LOG='debug'
-.\src-tauri\target\release\falconbroom-tauri.exe 2>&1 | Tee-Object tauri_run.log
-```
-
-This is useful when `3009` is unavailable or you prefer to run the backend on a different port for testing.
+`FALCONBROOM_BACKEND_URL` configures a remote HTTPS processing backend; it is
+not a way to select the local sidecar's port. Remote processing and optional
+service settings have different privacy and availability implications.
 
 2. Start frontend (in another terminal):
 
@@ -71,7 +58,9 @@ npm install
 npm run dev
 ```
 
-3. Open the Vite UI at `http://127.0.0.1:5174` (or run the Tauri app which points to that dev path). Use the file picker or enter `samples/demo/customers.csv`, click `Suggest` to populate the recipe editor, then `Preview` and `Apply`.
+3. Vite serves the development UI at `http://127.0.0.1:1421`. A browser-only
+run does not exercise the desktop security, vault and account-isolation paths;
+use the Tauri app for desktop testing. See the [desktop user guide](desktop-user-guide.md).
 
 ## Tauri development and prerequisites
 

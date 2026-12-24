@@ -1,47 +1,32 @@
-# Building and packaging FalconBroom
+# Building the Windows desktop app
 
-See [Development](development.md) for prerequisites. The following packaging instructions are retained from the previous README for reference. The named prepare/package scripts were not found in the current tracked tree; verify the build script locations and commands before using them. Do not treat these historical commands as tested build steps.
+These are source-build steps, not instructions for installing the published
+beta. The [release workflow](../.github/workflows/release.yml) is the
+reference for its build environment. Install Rust, the Tauri 2 CLI, Node.js
+and Python build dependencies first; the release workflow uses Python 3.12
+and Node.js 20. Configure the intended public Supabase project settings without
+putting service-role credentials in the client.
 
-
-The repository includes helper scripts that prepare a bundled Python virtual environment and copy the Python app into `src-tauri` resources so the generated installer can run without a system Python.
-
-Steps (recommended):
-
-1. Prepare the bundled Python environment (creates `src-tauri/py` and `src-tauri/python_app`):
-
-Windows (PowerShell):
+From the repository root in PowerShell:
 
 ```powershell
-cd src-tauri/scripts
-./prepare_python_env.ps1
+python -m pip install -r requirements.txt -r requirements-build.txt
+python scripts\build_sidecar.py
+Set-Location frontend
+npm ci
+Set-Location ..\src-tauri
+cargo tauri build --bundles nsis
 ```
 
-macOS / Linux:
+The sidecar script builds a one-file PyInstaller backend and copies it to
+`src-tauri/binaries` with the target triple. The Tauri configuration bundles
+that sidecar and runs the frontend build. The NSIS installer is written under
+`src-tauri/target/release/bundle/nsis`. Rebuild the sidecar after backend
+changes; changing source files alone does not update an existing installer.
 
-```bash
-cd src-tauri/scripts
-./prepare_python_env.sh
-```
-
-2. Build the Tauri installer (this will include the prepared `py` venv and `python_app` directory in the app bundle):
-
-Windows:
-
-```powershell
-cd scripts
-./package_windows.ps1
-```
-
-macOS / Linux:
-
-```bash
-cd scripts
-./package_unix.sh
-```
-
-3. The built artifacts and installers appear under `src-tauri/target` (platform-specific subfolders).
-
-Notes and caveats:
- - The packaging scripts create a virtualenv and install Python dependencies into it. The resulting installer includes that venv and the `fbroom` Python package directory so the app can run without a system Python.
- - This approach increases installer size (bundling a Python venv). Test installers on target platforms to ensure paths and file permissions are correct.
- - For maximum portability you can consider shipping a small native runtime (reimplementing the runtime in Rust) instead of bundling Python.
+These commands have not been verified as a complete installer build on every
+machine. Test installation, account isolation, vault recovery, workflows,
+notifications and uninstall on a clean Windows system before distribution.
+Review the [release checklist](../RELEASE_CHECKLIST.md) and
+[security notes](security.md). A checksum does not authenticate the publisher;
+the release workflow described here does not configure installer code signing.

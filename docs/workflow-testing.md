@@ -102,6 +102,13 @@ The optional allowed-failure percentage fails only when the failure rate
 **exceeds** the threshold. Additional worksheet rules require an uploaded XLSX
 and selected main sheet. Rules apply at review and run; automatic schedules do
 not permit overriding a blocking failure.
+Financial column comparisons and expected totals use decimal arithmetic with
+up to six decimal places and require values in the same currency or unit.
+They treat blank, malformed and formula cells as failures. Test both warn and
+block severities with matching and mismatching values before using real data.
+For a row comparison, also include one mismatched row and one invalid row in
+the same file: the finding should count and identify both without displaying
+their values.
 
 ## 3. Test transformations and structural edits
 
@@ -286,6 +293,59 @@ Windows notification without names, paths or row values. Test on an installed
 Windows build with notifications enabled in Windows settings; Windows may keep
 notifications after sign-out. Turn them off using the same schedule control.
 
+### Reconciliation and SQLite inputs
+
+For one-to-one financial matching, first save and approve a workflow with a
+join. Under **Financial matching for a new version**, select the join, enter
+the amount column on each side, choose a nonnegative tolerance and a warning
+or blocking severity, then save and approve the draft. The check compares
+exact join keys and decimal amounts after the relevant input cleaning and
+before the join. Values must use the same currency or unit and at most six
+decimal places. Review synthetic inputs with a missing key on each side, a
+duplicate, an invalid amount and a difference above the tolerance. Findings
+show counts without values; blocking checks require a manual override and
+stop automatic runs. The existing join independently rejects duplicate
+right-side keys, even when the financial check only warns.
+
+For a completed non-branched automatic run with a recorded output digest, expand **Reconciliation ledger**,
+choose an output key and per-file or global key scope, and load completed runs.
+Preview and confirm a ledger update. Run changed data and preview again to see
+added, changed and removed counts. Keys must be nonempty and unique within each
+input; global scope also rejects duplicates across inputs. Removing a previously
+tracked input requires its own preview and confirmation. Deleting the schedule
+also deletes the ledger; originals and run outputs are not changed. Ledgers are
+limited to 200 inputs and 10,000 rows and store value hashes encrypted per account.
+
+To try SQLite, create a local test database with an ordinary table whose column
+names match an approved workflow, select **Read a SQLite table**, choose the
+database and table, and save the schedule. Confirm the completed output reflects
+committed rows, including rows in a live WAL. For a saved join, SQLite can be
+selected as a join input; changing that table triggers another folder-input
+run at the next check. Database and WAL sizes are each capped at 100 MiB and the
+CSV snapshot at 20 MiB, 100,000 rows and one million cells. Views, virtual tables,
+generated columns and BLOBs are rejected. SQLite can use or create its normal
+shared-memory file; the database is opened read-only. Row ordering is unspecified.
+
+### Large scheduled CSV or TSV inputs
+
+Opt in to **Allow large scheduled CSV/TSV inputs** for one local file or folder.
+Only trim, rename, drop-column and delete-row steps are accepted; joins, branches,
+quality rules and other transformations are rejected. Inputs can be up to 100 MiB,
+100,000 rows, 200 columns, one million cells and 1 MiB of UTF-8 headers; the
+normal CSV field-size limit still applies. The output must fit within 20 MiB,
+including for delivery. Folder scans retain their 200 MiB cumulative limit.
+Processing runs in a separate worker limited to 256 MiB. Available physical
+memory and commit requirements increase with input size, and the vault needs
+512 MiB of free space. These checks are estimates, not a reservation. The app
+must remain open and signed in for scheduled checks; originals are not modified.
+
+Use synthetic input and a suitable approved workflow that removes enough rows or
+columns to make the output no larger than 20 MiB. Verify the input, output and
+error for an oversized output. Other formats and workflows retain their normal limits.
+One packaged-worker test with 100 MiB of synthetic input and 19.1 MiB of output
+measured 123.2 MiB peak job commit. This is one observation, not a worst-case
+estimate; the enforced 256 MiB worker limit can reject other inputs.
+
 ### Folder inputs and retention
 
 1. Make a separate local test folder and copy `orders.csv` into it. Upload and
@@ -309,6 +369,13 @@ notifications after sign-out. Turn them off using the same schedule control.
    performed. Review retention before removing the schedule: its retention
    review will no longer be available after removal.
 
+To test fairer checks, make a folder schedule and a separate vault-input
+schedule due together. A folder backlog should not keep the other due
+schedule from receiving a check. In a separate test, place a recently changed
+file before a stable file alphabetically; the stable file should run while the
+other waits. Missing or ambiguous join matches can still pause the schedule,
+and the 200 MiB scan limit still applies.
+
 The 60-second settling time cannot guarantee a producer has finished writing.
 Folder changes are observed only at checks; a file removed and restored
 unchanged between checks may not be detected.
@@ -320,8 +387,25 @@ Copies outside the app and filesystem remnants are not erased.
 
 New folder runs can recover automatically if interrupted before execution
 begins, or if a completed vault-only run has a readable output matching its
-recorded digest. Delivery schedules and other uncertain cases still pause for
-review. Older run records without a digest also require review.
+recorded digest. Delivery schedules, change-report schedules interrupted after
+execution starts, and other uncertain cases still pause for review. A folder
+schedule with change reports requires retry after review rather than marking
+the input processed. Older run records without a digest also require review.
+
+To test automatic change reports, create a non-branched schedule and choose a
+unique, nonempty output key. Run a synthetic file, then alter, add and remove
+keyed rows and run it again. Check the added, changed, removed and unchanged
+counts in history and verify the full output. Duplicate keys, changed output
+columns, or exceeding 200 inputs or 10,000 total baseline rows pause the
+schedule before delivery. The report compares cell text values, not workbook
+formatting or metadata, and does not support formula cells in the selected
+output sheet. The baseline advances when the report succeeds, even if later
+delivery fails. Removing an entire input file does not create a deletion
+report. The operations overview summarizes checks and warnings, not the
+number of files waiting in folders. Use its filters to see due checks,
+upcoming checks within seven days, or schedules needing attention. A completed
+scheduled run with a warning-level quality finding appears in the attention
+view; open the schedule and run history to inspect it.
 
 Open **Evidence report** on a history item to preview its saved run metadata.
 You can explicitly save an unencrypted HTML, JSON or Markdown report. Reports

@@ -8,6 +8,6 @@ FalconBroom is available for Windows as proprietary pre-release software for per
 4. Run the installer only if you trust the publisher and the file. Follow the installer and application prompts.
 5. Evaluate the app using [synthetic sample data](../samples/demo/customers.csv), retain original files, and verify results.
 
-The installed beta may not contain newer source-branch features. The app may require online account verification and optional remote services. Do not use sensitive or regulated data for beta evaluation.
+The installed beta may not contain newer source-branch features. The app may require online account verification and optional remote services. Do not use sensitive or regulated data for beta evaluation. See the [desktop user guide](desktop-user-guide.md) for the current Source, Uploads, Joins, Workflows and Settings tabs.
 
 See the [beta license](../LICENSE), [test-data policy](../PRIVACY.md), [draft privacy notice](customer-privacy-notice-draft.md), and [security notes](security.md). Developers building from source should follow the [development guide](development.md).

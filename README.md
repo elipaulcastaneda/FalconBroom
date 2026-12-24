@@ -41,7 +41,8 @@ These describe the project's capabilities and intended workflows; the downloadab
 | Guide | Description |
 | --- | --- |
 | [Installation](docs/installation.md) | Windows beta download and evaluation guidance |
-r| [Workflow testing](docs/workflow-testing.md) | Step-by-step desktop workflow tests and button locations |
+| [Desktop user guide](docs/desktop-user-guide.md) | Source, Uploads, Joins, Workflows and Settings |
+| [Workflow testing](docs/workflow-testing.md) | Step-by-step desktop workflow tests and button locations |
 | [Prompt guide](docs/prompt-guide.md) | Natural-language instructions and examples |
 | [Supported sources](docs/supported-sources.md) | File uploads and backend source connectors |
 | [Development](docs/development.md) | Architecture, backend and frontend setup, local development |
@@ -57,108 +58,15 @@ See the [test-data policy](PRIVACY.md), [draft customer privacy notice](docs/cus
 
 ## License
 
-<<<<<<< HEAD
-Source connector support
-- The API accepts local files, `file://` URIs, `http://` and `https://` downloads, `s3://bucket/key` objects, and warehouse-style URIs for SQLite or DuckDB.
-- Warehouse URIs materialize query results to a cached CSV before profiling or previewing them, for example `sqlite:///data/demo/sample.db?table=people` or `duckdb:///data/demo/sample.duckdb?query=SELECT%20*%20FROM%20people`.
-- Use `POST /resolve-source` to inspect how a source was resolved and where the materialized file lives.
+FalconBroom is proprietary beta software. See [LICENSE](LICENSE) for the
+terms of personal and internal business evaluation.
 
-Example quick test:
-1. Start backend:
+## Current-source desktop feature notes
 
-```bash
-python -m uvicorn fbroom.main:app --reload --port 3009
-```
+These notes describe the current source, not necessarily a published installer.
+For build instructions, see [Development](docs/development.md) and
+[Building](docs/building.md).
 
-Alternative runner and helper scripts
-
-If running via the `uvicorn` CLI fails to bind on your machine, use the programmatic entrypoint added for development (it respects the `PORT` environment variable). The repo also includes two helper PowerShell scripts under `scripts/`:
-
-- `scripts/run_dev.ps1` — runs the backend in development mode (hot reload) on port `3009` (dev-only features).
-- `scripts/run_prod.ps1` — runs the backend in production-like mode (programmatic runner) on port `3010`.
-
-Usage (PowerShell):
-
-```powershell
-# Development (dev-only features, hot reload)
-.\scripts\run_dev.ps1
-
-# Production-like (no reload, programmatic runner)
-.\scripts\run_prod.ps1
-```
-
-If the default dev port `3009` is already in use on your system, change the `PORT` env var in the script or pass a different port explicitly (for example `3010`).
-
-Running the packaged Tauri app against a specific backend port
-
-When launching the packaged native app you can point it at a backend running on a non-default port by setting the `FALCONBROOM_BACKEND_URL` environment variable before starting the native executable. Example (PowerShell):
-
-```powershell
-$env:FALCONBROOM_BACKEND_URL='http://127.0.0.1:3010'
-$env:RUST_LOG='debug'
-.\src-tauri\target\release\falconbroom-tauri.exe 2>&1 | Tee-Object tauri_run.log
-```
-
-This is useful when `3009` is unavailable or you prefer to run the backend on a different port for testing.
-
-2. Start frontend (in another terminal):
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-3. Open the Vite UI at `http://127.0.0.1:5174` (or run the Tauri app which points to that dev path). Use the file picker or enter `data/demo/customers.csv`, click `Suggest` to populate the recipe editor, then `Preview` and `Apply`.
-
-Running the packaged Tauri app (native)
---------------------------------------
-
-Prerequisites:
-- Rust toolchain (`rustup` + `cargo`) installed
-- Node.js + npm installed
-- Python 3.11 recommended (install from https://python.org). Newer Python versions such as 3.14 may not yet have prebuilt wheels for some native dependencies used by this project (e.g., `duckdb`, `polars`). The build and packaging scripts assume Python 3.11 or a compatible system Python is available in PATH.
-
-Note: if you already have Python 3.11 installed you can create a venv and install dependencies:
-
-Windows (PowerShell):
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
-```
-
-macOS / Linux:
-
-```bash
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip setuptools wheel
-python -m pip install -r requirements.txt
-```
-
-To run the Tauri app in dev mode (it will spawn the Python backend automatically):
-
-```powershell
-# from repo root
-cd frontend
-npm install
-npm run build   # build the frontend assets
-
-# run the Tauri app from the correct project folder
-cd ..\src-tauri
-cargo tauri dev
-```
-
-Or from `frontend`, use the helper script:
-
-```powershell
-npm run tauri:dev
-```
-
-Notes:
 - In Workflows, use the section links to reach the run, review, history, reminder and automatic-schedule areas. After selecting a version, open **Inspect steps, joins, branches and editing options** to review its configuration or create a new draft; **Synthetic workflow test cases** is directly below it. Approve a reviewed draft before running it. Upload and match a file, then choose **Validate and review**; the review appears next, with **Confirm and run**. Find output downloads and comparisons under **Workflow run history and export**. Join inputs are configured during column matching.
 - Archived workflow versions are hidden unless **Show archived versions** is selected. An archived version can be permanently deleted after confirmation, once its reminders and automatic schedules are removed; the last version also requires deleting shared synthetic test cases first. Other versions, saved join snapshots, run history, outputs, uploads and external copies remain.
 - In run history, delete an individual completed, failed or blocked run and its vault output together after confirmation. Started or interrupted runs cannot be deleted; an incomplete failed-run bundle must first be reviewed and removed using interrupted-file cleanup. Deletion affects future comparison baselines and leaves schedule results, other runs' comparisons, downloads, delivered files, backups and filesystem remnants intact. It is not secure erasure. A minimal protected used-review marker remains to prevent a reviewed run from being replayed.
@@ -182,12 +90,15 @@ Notes:
 - Separately, users can explicitly authorize automatic schedules for an approved workflow version, including its saved joins. Select an existing protected upload or an exact local file for each input, the current column mappings, optional worksheet names, a first time and a daily, 7-day or 30-day interval. These schedules run only while the desktop app is open and signed in; checks occur roughly once a minute, one schedule per check. A started run may finish after sign-out. Missed occurrences run once, then return to the original cadence; intervals use fixed 24-hour days. The app validates the chosen files and captures their column names at setup. Changed column names or order, unavailable inputs, unapproved versions, blocking quality rules or other failures pause the schedule; warnings remain informational. Extra input columns require explicit permission. Schedules can be paused, resumed or removed, and interrupted runs pause for history review rather than automatically retrying. Review history before resuming an interrupted run to avoid duplicates. Successfully read local inputs are retained in the encrypted vault on each attempt; outputs and run history are also encrypted there. Optionally authorize a plaintext copy or AES-256 encrypted ZIP in an explicitly chosen local folder. ZIP passphrases are session-only by default and must then be re-entered after sign-out or restart. You may instead opt in per schedule to remember the passphrase in its encrypted account-scoped vault record on this device, and may replace or forget it later. The Windows-user-protected vault does not protect it from malware or someone controlling that Windows account. Removing a schedule removes its remembered passphrase but does not erase backups. A session passphrase takes precedence over a remembered one. A due schedule pauses before running if its passphrase is unavailable. Re-entering a different passphrase changes the password for future ZIPs, not existing ones. ZIP filenames and entry names are visible; keep strong passphrases separately. The delivered file, including ZIP overhead, is limited to 20 MiB. Filenames use the run ID, existing files are not overwritten, and a delivery failure pauses the schedule without deleting its vault output. Synced folders may disclose plaintext copies. Automatic schedules never accept quality-rule overrides or apply matching suggestions.
 - For a branched schedule, explicitly choose the named outputs to deliver; they are placed together in one plaintext or AES-256 ZIP. Scheduled local delivery verifies the chosen folder's volume and file ID when authorized and again before running and publishing. It opens each folder component without following reparse points, holds directory handles against renaming, and publishes relative to the verified folder handle without overwriting existing files. Filesystems that cannot provide the required identity and handle-relative operations are rejected. Existing schedules without a recorded folder identity pause until you choose and authorize a folder, then resume them explicitly. A changed or unavailable folder also pauses the schedule. A file ID can be reused after deletion and is not permanent proof of identity across restarts or volume replacement. These protections do not defend against an administrator or malware running as the same user. An interruption can leave a temporary file in the selected folder, including plaintext if an unencrypted copy was selected; review and remove any `.falconbroom-*.tmp` files yourself after an interruption. Interrupted branched runs can also leave an inaccessible encrypted bundle in the vault.
 - Automatic schedules may instead use selected weekdays or a monthly day (including the last day), at a local time in a named IANA time zone. Preview the next five occurrences before authorizing. Dates missing from a month and nonexistent daylight-saving times are skipped; repeated daylight-saving times occur once, at the first occurrence. As with fixed intervals, missed occurrences are caught up once. Time-zone rules come from the system or bundled time-zone data and may change with updates; review schedules when rules change. The app must remain open and signed in for checks.
-- An automatic schedule can instead scan explicitly selected local input folders, using an uploaded sample per folder to establish columns, even when the folder is empty. A folder join requires a main input folder; matching uses the case-insensitive filename stem, ignoring extensions, and every main file needs one unambiguous matching file in each folder join. Existing main files are included at the first check. Each new or changed matched set, including a changed join or fixed input, runs separately; deleted files are not processed. Subfolders and unsupported extensions are ignored. Each folder may contain at most 1,000 supported files, each file is limited to 20 MiB, and a scan is limited to 200 MiB of folder inputs. Files modified within the preceding 60 seconds wait for another check. This is only a settling heuristic, not proof another program has finished writing; use atomic file publication when possible. Folder identity is checked with Windows handles, and replacement or redirection pauses the schedule. Recreate the schedule to authorize a replacement input folder. Originals are never modified or deleted. Encrypted snapshots are retained even after a failed attempt.
+- An automatic schedule can instead scan explicitly selected local input folders, using an uploaded sample per folder to establish columns, even when the folder is empty. A folder join requires a main input folder; matching uses the case-insensitive filename stem, ignoring extensions, and every main file needs one unambiguous matching file in each folder join. Existing main files are included at the first check. Each new or changed matched set, including a changed join or fixed input, runs separately; deleted files are not processed. Subfolders and unsupported extensions are ignored. Each folder may contain at most 1,000 supported files, normally limited to 20 MiB each; the restricted large CSV/TSV mode below permits up to 100 MiB per file. A scan is limited to 200 MiB of folder inputs. Files modified within the preceding 60 seconds wait for another check. This is only a settling heuristic, not proof another program has finished writing; use atomic file publication when possible. Folder identity is checked with Windows handles, and replacement or redirection pauses the schedule. Recreate the schedule to authorize a replacement input folder. Originals are never modified or deleted. Encrypted snapshots are retained even after a failed attempt.
 - Folder progress is stored encrypted per account. A due schedule handles at most one changed set per check until no changes remain, then advances its next due time. Duplicate processing cannot be ruled out after an interruption: inspect the recorded input, run history and destination, then explicitly mark it processed or choose to retry before resuming. Marking processed can skip an unfinished run; retrying can duplicate a completed run or delivery. Quality, schema, matching, delivery and other failures pause for review. Each set uses whole-file snapshots, not incremental rows, and separate outputs are not automatically merged.
 - Each automatic schedule offers review-only retention by age or by keeping the newest count; runs and encrypted input snapshots are counted separately. Preview candidates and individually confirm each deletion. Completed runs and outputs are considered; snapshots are considered only when tagged by this version, not older untracked snapshots. Saved references, recent workflow review tokens, active or unresolved input sets and redirected files block deletion, with references checked again before removal. In-memory selections and copies outside the app are not tracked; refresh any open views after cleanup. Originals, deliveries and backups are not deleted, used-review markers remain, and deletion is not secure erasure. No cleanup runs automatically.
 - New automatic schedules with saved joins can optionally warn when a join has unmatched rows. The warning remains on the schedule until a later run has no unmatched rows; it does not stop the run or delivery. Counts are summed across join stages rather than unique source rows. This is not a comprehensive referential-integrity check.
 - Optional freshness alerts check a local file's modification time or the newest supported file in a folder against a user-selected threshold; empty, unavailable and future-dated sources also alert. They do not monitor vault inputs or prove data completeness. Checks run only while the app is open and signed in, and process one monitored schedule per idle check; due work takes priority, so alerts may be delayed. Paused schedules are not checked.
 - Windows notifications may be enabled separately for each schedule. A generic message is sent for freshness warnings, relationship warnings and schedules that pause; it contains no workflow name, path or row data. Windows can retain notifications after sign-out, and operating-system notification settings can prevent display. The app also shows warnings in-app.
+- Each automatic schedule offers an optional, encrypted reconciliation ledger for completed non-branched outputs with a recorded output digest; older runs without one cannot be used. Choose an output key and per-file or global uniqueness, preview added, changed, removed and unchanged counts, then explicitly confirm each update. Folder inputs are identified by their case-insensitive filename stem; deleting an input from the ledger requires a separate preview and confirmation. A key cannot appear in two inputs in a global ledger; remove it from its earlier input first. The key, scope and output columns cannot be changed after the first commit. A ledger holds at most 200 inputs and 10,000 rows total; it stores hashes rather than row values, and removing its schedule also removes the ledger. It does not update automatically or modify original inputs.
+- An automatic schedule can opt in to a restricted large-input mode for one local CSV or TSV file or folder, up to 100 MiB per input. The output remains capped at 20 MiB, so larger inputs must be reduced sufficiently by the supported steps. Only trim, rename, drop-column and delete-row operations are supported; joins, branches, quality rules and other transformations are not supported in this mode. Inputs remain limited to 100,000 rows, 200 columns, one million cells and 1 MiB of UTF-8 headers, and the normal CSV field-size limit still applies. A separate worker processes the data with a 256 MiB Windows job memory limit. Available memory and commit requirements increase with input size, and 512 MiB of free space is required on the vault drives; these checks do not reserve system resources. Other workflows and formats retain their existing limits. Folder scans still have a 200 MiB cumulative limit. This mode does not change the open-and-signed-in requirement.
+- Automatic schedules may select a local SQLite database and an ordinary table as a main or saved-join input. The table is read in a read-only transaction into an encrypted CSV snapshot, including committed live WAL data; the database itself is not changed. SQLite may use or create its normal shared-memory file. Values are converted to text, with SQL NULL becoming an empty field. Views, virtual tables, generated columns and BLOB values are not supported. The database and WAL are each limited to 100 MiB, and the converted table to 20 MiB, 100,000 rows and one million cells. Table row order is not guaranteed. SQLite sources are not covered by freshness alerts.
 - New folder runs record an output digest and can recover automatically after an interruption only when execution had not begun or a completed vault-only run and its output digest are verified. Delivery schedules and other uncertain cases still pause for review. Existing runs without a digest cannot use completion-based recovery. Run history can preview an evidence report and export HTML, JSON or Markdown after confirmation; exports are unencrypted and can contain sensitive metadata, and are not signatures or proof of delivery.
   Online account verification must succeed. While paused, a due occurrence can be skipped before resuming.
 - Optional input profiling compares the first 20,000 rows of the current file with a user-selected baseline, using the chosen column mappings. It reports empty, numeric, text and formula counts without copying cell values; it never changes the mapping or blocks a run. Optional run comparison uses a user-selected unique nonempty key and columns in two completed runs of the same workflow family. It reports added, removed and changed row counts; changed values are shown only on request, up to 20 keys, and are not saved to run history. The key and selected columns must exist in both outputs and cannot contain formulas.
@@ -221,56 +132,6 @@ Desktop release security checklist
 - Test install, launch, sign-in, restart, sign-out, workspace deletion, and uninstall on a clean Windows machine. Verify the bundled privacy notice and that desktop analytics does not load. Do not publish an untested build.
 - Before release, finalize the privacy notice and have qualified counsel assess applicable privacy and breach-notification obligations. Account deletion through a trusted service remains a release blocker for the advertised workflow.
 - Prepare an incident response process: identify an owner and contact, restrict and preserve relevant evidence, contain the issue and revoke affected credentials, investigate scope and affected data, document decisions, and assess notification obligations and deadlines with counsel. Verify that monitoring, contacts, and backup/recovery procedures actually work; documenting them alone does not establish compliance.
-
-Packaging a self-contained installer
-----------------------------------
-
-The repository includes helper scripts that prepare a bundled Python virtual environment and copy the Python app into `src-tauri` resources so the generated installer can run without a system Python.
-
-Steps (recommended):
-
-1. Prepare the bundled Python environment (creates `src-tauri/py` and `src-tauri/python_app`):
-
-Windows (PowerShell):
-
-```powershell
-cd src-tauri/scripts
-./prepare_python_env.ps1
-```
-
-macOS / Linux:
-
-```bash
-cd src-tauri/scripts
-./prepare_python_env.sh
-```
-
-2. Build the Tauri installer (this will include the prepared `py` venv and `python_app` directory in the app bundle):
-
-Windows:
-
-```powershell
-cd scripts
-./package_windows.ps1
-```
-
-macOS / Linux:
-
-```bash
-cd scripts
-./package_unix.sh
-```
-
-3. The built artifacts and installers appear under `src-tauri/target` (platform-specific subfolders).
-
-Notes and caveats:
- - The packaging scripts create a virtualenv and install Python dependencies into it. The resulting installer includes that venv and the `fbroom` Python package directory so the app can run without a system Python.
- - This approach increases installer size (bundling a Python venv). Test installers on target platforms to ensure paths and file permissions are correct.
- - For maximum portability you can consider shipping a small native runtime (reimplementing the runtime in Rust) instead of bundling Python.
-
-
-
-A tool to join data sources and automate data preparation. 
 
 API cURL examples
 ------------------
@@ -317,6 +178,3 @@ Response (excerpt):
 	]
 }
 ```
-=======
-FalconBroom is proprietary beta software. See [LICENSE](LICENSE) for the terms of personal and internal business evaluation.
->>>>>>> e9d50dd2c78a817b31f7e512b0137e9fc89bbb40

@@ -1694,6 +1694,101 @@ def test_saved_join_version_requires_approval_and_reuses_settings_with_new_files
     assert "join_template" not in next(item for item in library if item["id"] == base["id"])
 
 
+@pytest.mark.parametrize("severity", ["warn", "block"])
+def test_financial_quality_rule_in_manual_and_automatic_runs(desktop, tmp_path, severity):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,1\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    draft = client.post(f"/desktop/reusable-workflows/{base['id']}/save-quality-version", headers=headers("a"), json={
+        "rules": [{"type": "total_matches", "column": "id", "expected": "1", "severity": severity}],
+    }).json()["workflow"]
+    workflow_endpoint = f"/desktop/reusable-workflows/{draft['id']}"
+    assert client.post(f"{workflow_endpoint}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    source, _ = upload("a", "bad.csv", b"name,id\nBob,2\n")
+    reviewed = client.post(f"{workflow_endpoint}/review", headers=headers("a"), json={"source_path": source})
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["quality_blocked"] == (severity == "block")
+    manual = client.post(f"{workflow_endpoint}/run", headers=headers("a"), json={
+        "review_token": reviewed.json()["review_token"], "confirm": True,
+    })
+    assert manual.status_code == (422 if severity == "block" else 200)
+    local = tmp_path / "scheduled.csv"
+    local.write_bytes(b"name,id\nAlice,1\n")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": draft["id"], "inputs": [{"kind": "local", "path": str(local)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    local.write_bytes(b"name,id\nBob,2\n")
+    _make_automatic_schedule_due(saved.json()["schedule"])
+    result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert result["last_result"]["status"] == ("blocked" if severity == "block" else "completed")
+    assert result["last_result"].get("quality_warnings", 0) == (1 if severity == "warn" else 0)
+
+
+@pytest.mark.parametrize("severity", ["warn", "block"])
+def test_cross_file_financial_matching_in_manual_and_scheduled_runs(desktop, severity):
+    client, headers, upload = desktop
+    left, normalized = upload("a", "left.csv", b"name,id,amount\nAlice,1,10\nBob,2,5\n")
+    right, _ = upload("a", "right.csv", b"id,paid\n1,9\n3,5\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    join = {"source_path": right, "left_key": "id", "right_key": "id", "join_type": "left"}
+    joined = client.post(f"/desktop/reusable-workflows/{base['id']}/save-join-version", headers=headers("a"), json=join)
+    assert joined.status_code == 200, joined.text
+    joined_url = f"/desktop/reusable-workflows/{joined.json()['workflow']['id']}"
+    assert client.post(f"{joined_url}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    configuration = {"stage": 1, "rule": {"left_amount": "amount", "right_amount": "paid",
+                                               "tolerance": "0", "severity": severity}}
+    assert client.post(f"{joined_url}/save-financial-match-version", headers=headers("b"), json=configuration).status_code == 404
+    saved = client.post(f"{joined_url}/save-financial-match-version", headers=headers("a"), json=configuration)
+    assert saved.status_code == 200, saved.text
+    workflow_id = saved.json()["workflow"]["id"]
+    endpoint = f"/desktop/reusable-workflows/{workflow_id}"
+    assert client.post(f"{endpoint}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    reviewed = client.post(f"{endpoint}/review", headers=headers("a"), json={"source_path": left, "join": join})
+    assert reviewed.status_code == 200, reviewed.text
+    finding = reviewed.json()["quality_findings"][0]
+    assert finding["counts"]["amount_differences"] == 1
+    assert finding["counts"]["left_unmatched_keys"] == finding["counts"]["right_unmatched_keys"] == 1
+    assert reviewed.json()["quality_blocked"] == (severity == "block")
+    result = client.post(f"{endpoint}/run", headers=headers("a"), json={
+        "review_token": reviewed.json()["review_token"], "confirm": True,
+    })
+    assert result.status_code == (422 if severity == "block" else 200)
+    copied = client.post(f"{endpoint}/save-join-version", headers=headers("a"), json=join)
+    assert copied.status_code == 200 and copied.json()["workflow"]["financial_matches"] == saved.json()["workflow"]["financial_matches"]
+    removed = client.post(f"{endpoint}/save-financial-match-version", headers=headers("a"), json={"stage": 1, "rule": None})
+    assert removed.status_code == 200 and removed.json()["workflow"]["financial_matches"] == []
+    incompatible = client.post(f"{endpoint}/save-structural-version", headers=headers("a"), json={
+        "step": {"action": "drop_column", "column": "amount", "params": {}},
+    })
+    assert incompatible.status_code == 200, incompatible.text
+    broken_id = incompatible.json()["workflow"]["id"]
+    rejected = client.post(f"/desktop/reusable-workflows/{broken_id}/approve", headers=headers("a"), json={"confirm": True})
+    assert rejected.status_code == 400
+    case = client.post(f"{endpoint}/test-cases", headers=headers("a"), json={
+        "name": "Cross-file check",
+        "input_file": _case_file("csv", b"name,id,amount\nAlice,1,10\nBob,2,5\n"),
+        "join_inputs": [_case_file("csv", b"id,paid\n1,9\n3,5\n")],
+        "expected_file": _case_file("csv", b"name,id,amount,right.id,right.paid\nalice,1,10,1,9\nbob,2,5,,\n"),
+        "expected_blocked": severity == "block", "confirm_synthetic": True,
+    })
+    assert case.status_code == 200, case.text
+    checked = client.post(f"{endpoint}/test-cases/{case.json()['test_case']['id']}/run", headers=headers("a"))
+    assert checked.status_code == 200 and checked.json()["passed"], checked.text
+    assert checked.json()["quality_findings"][0]["counts"]["amount_differences"] == 1
+    schedules = "/desktop/reusable-workflows/automatic-schedules"
+    schedule = client.post(schedules, headers=headers("a"), json={
+        "workflow_id": workflow_id, "inputs": [{"kind": "vault", "path": left}, {"kind": "vault", "path": right}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert schedule.status_code == 200, schedule.text
+    _make_automatic_schedule_due(schedule.json()["schedule"])
+    scheduled = client.post(f"{schedules}/tick", headers=headers("a")).json()["schedule"]
+    assert scheduled["last_result"]["status"] == ("blocked" if severity == "block" else "completed")
+
+
 def test_quality_rules_block_runs_and_runs_are_compared(desktop):
     client, headers, upload = desktop
     _, normalized = upload("a", "initial.csv", b"name,id\n Alice ,001\n")
@@ -2457,6 +2552,220 @@ def _make_automatic_schedule_due(schedule):
         main._write_record(path, record)
 
 
+def test_due_schedules_share_checks_when_folder_has_backlog(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "fair-inputs"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    common = {"workflow_id": workflow["id"], "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+              "interval_days": 1, "confirm": True}
+    first = client.post(endpoint, headers=headers("a"), json={**common, "inputs": [{
+        "kind": "folder", "path": str(folder), "sample_path": sample,
+        "folder_identity": main.workflow_schedule_files.folder_identity(str(folder)),
+    }]}).json()["schedule"]
+    second = client.post(endpoint, headers=headers("a"), json={**common, "inputs": [{"kind": "vault", "path": sample}]}).json()["schedule"]
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()
+    for name in ("a.csv", "b.csv"):
+        path = folder / name
+        path.write_bytes(b"name,id\nAlice,001\n")
+        os.utime(path, (old, old))
+    _make_automatic_schedule_due(first)
+    _make_automatic_schedule_due(second)
+    one = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    two = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert {one["id"], two["id"]} == {first["id"], second["id"]}
+
+
+def test_folder_waiting_file_does_not_block_ready_file(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "waiting-inputs"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder), "sample_path": sample,
+        "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    earlier = folder / "a.csv"
+    earlier.write_bytes(b"name,id\nAlice,001\n")
+    ready = folder / "b.csv"
+    ready.write_bytes(b"name,id\nBob,002\n")
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()
+    os.utime(ready, (old, old))
+    _make_automatic_schedule_due(saved.json()["schedule"])
+    result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert result["last_result"]["status"] == "completed" and result["last_result"]["input_name"] == "b.csv"
+    waiting = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert waiting["last_result"]["status"] == "waiting"
+    os.utime(earlier, (old, old))
+    wrapped = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert wrapped["last_result"]["status"] == "completed" and wrapped["last_result"]["input_name"] == "a.csv"
+
+
+def test_automatic_change_report_keeps_output_and_private_baseline(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "incremental-inputs"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder), "sample_path": sample,
+        "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1,
+        "incremental_key": "id", "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    source = folder / "data.csv"
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()
+    source.write_bytes(b"name,id\nAlice,001\nBob,002\n")
+    os.utime(source, (old, old))
+    _make_automatic_schedule_due(schedule)
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert first["last_result"]["change_report"]["counts"]["added_rows"] == 2
+    source.write_bytes(b"name,id\nAlicia,001\nCarol,003\n")
+    os.utime(source, (old, old))
+    second = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert "incremental_ledger" not in second
+    assert second["last_result"]["change_report"]["counts"] == {
+        "added_rows": 1, "changed_rows": 1, "removed_rows": 1, "unchanged_rows": 0,
+    }
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        run = main._read_record(main.HISTORY_DIR / f"{second['last_result']['run_id']}.json")
+        assert run["change_report"] == second["last_result"]["change_report"]
+        _, table = main._reusable_workflow_input(
+            run["output_path"], {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}, roots=(main.OUTPUTS_DIR,),
+        )
+        assert len(table.rows) == 2
+        record = main._read_record(main.RECIPES_DIR / f"{schedule['id']}.json")
+        assert "Alice" not in json.dumps(record["incremental_ledger"])
+        baseline = record["incremental_ledger"]
+        record["state"] = "running"
+        record["folder_inflight"] = {"key": "data", "signature": record["folder_ledger"]["data"],
+                                     "name": "data.csv", "run_id": run["id"], "recovery_protocol": 1}
+        main._write_record(main.RECIPES_DIR / f"{schedule['id']}.json", record)
+    interrupted = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert interrupted["state"] == "paused" and interrupted["last_result"]["status"] == "interrupted"
+    assert client.post(f"{endpoint}/{schedule['id']}/mark-processed", headers=headers("a"), json={"confirm": True}).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert main._read_record(main.RECIPES_DIR / f"{schedule['id']}.json")["incremental_ledger"] == baseline
+    denied = client.get(endpoint, headers=headers("b"))
+    assert all(item["id"] != schedule["id"] for item in denied.json()["schedules"])
+
+
+def test_automatic_change_report_pauses_on_duplicate_keys(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "bad-incremental-inputs"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "folder", "path": str(folder), "sample_path": sample,
+        "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1,
+        "incremental_key": "id", "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    source = folder / "data.csv"
+    source.write_bytes(b"name,id\nAlice,001\nBob,001\n")
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()
+    os.utime(source, (old, old))
+    _make_automatic_schedule_due(saved.json()["schedule"])
+    result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert result["state"] == "paused"
+    assert result["last_result"]["status"] == "change_report_failed"
+    assert result["last_result"]["run_id"]
+    assert "unique, nonempty" in result["last_result"]["message"]
+    mark = client.post(f"{endpoint}/{result['id']}/mark-processed", headers=headers("a"), json={"confirm": True})
+    assert mark.status_code == 409
+
+
+def test_change_report_failure_preserves_baseline_and_stops_delivery(desktop, tmp_path):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    source = tmp_path / "source.csv"
+    source.write_bytes(b"name,id\nAlice,001\nBob,002\n")
+    delivery = tmp_path / "delivery"
+    delivery.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(source)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1,
+        "incremental_key": "id", "output_folder": str(delivery),
+        "output_folder_identity": main.workflow_schedule_files.folder_identity(str(delivery)), "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert first["last_result"]["change_report"]["counts"]["added_rows"] == 2
+    assert len(list(delivery.iterdir())) == 1
+    source.write_bytes(b"name,id\nAlice,001\nBob,001\n")
+    _make_automatic_schedule_due(first)
+    failed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert failed["state"] == "paused" and failed["last_result"]["status"] == "change_report_failed"
+    assert len(list(delivery.iterdir())) == 1
+    source.write_bytes(b"name,id\nAlicia,001\nCarol,003\n")
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    retried = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert retried["last_result"]["change_report"]["counts"] == {
+        "added_rows": 1, "changed_rows": 1, "removed_rows": 1, "unchanged_rows": 0,
+    }
+    assert len(list(delivery.iterdir())) == 2
+
+
+def test_automatic_change_report_uses_selected_workbook_sheet(desktop, tmp_path):
+    client, headers, upload = desktop
+
+    def workbook_bytes(name):
+        book = Workbook()
+        book.active.title = "Other"
+        book.active.append(["unused"])
+        sheet = book.create_sheet("Data")
+        sheet.append(["id", "name"])
+        sheet.append(["1", name])
+        stream = io.BytesIO()
+        book.save(stream)
+        book.close()
+        return stream.getvalue()
+
+    data = workbook_bytes("Alice")
+    source, normalized = upload("a", "initial.xlsx", data)
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        desktop_vault.write_encrypted_bytes(Path(normalized).with_suffix(".json"),
+                                            json.dumps({"source_path": source, "source_kind": "xlsx"}).encode())
+    saved = client.post("/desktop/reusable-workflows", headers=headers("a"), json={
+        "name": "Workbook report", "source_path": normalized, "sheet_name": "Data", "steps": [],
+    })
+    assert saved.status_code == 200, saved.text
+    workflow_id = saved.json()["workflow"]["id"]
+    assert client.post(f"/desktop/reusable-workflows/{workflow_id}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    local = tmp_path / "input.xlsx"
+    local.write_bytes(data)
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    created = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow_id, "inputs": [{"kind": "local", "path": str(local), "sheet_name": "Data"}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1,
+        "incremental_key": "id", "confirm": True,
+    })
+    assert created.status_code == 200, created.text
+    _make_automatic_schedule_due(created.json()["schedule"])
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert first["last_result"]["change_report"]["counts"]["added_rows"] == 1
+    local.write_bytes(workbook_bytes("Alicia"))
+    _make_automatic_schedule_due(first)
+    second = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert second["last_result"]["change_report"]["counts"]["changed_rows"] == 1
+
+
 def test_automatic_calendar_preview_and_catch_up(desktop):
     client, headers, upload = desktop
     source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
@@ -2605,6 +2914,235 @@ def test_automatic_freshness_alerts_check_empty_and_changed_folder(desktop, tmp_
     assert "freshness_alert" not in resolved["schedule"]
 
 
+def test_automatic_reconciliation_requires_review_and_detects_stale_preview(desktop, tmp_path):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    source = tmp_path / "scheduled.csv"
+    source.write_bytes(b"name,id\nAlice,001\nBob,002\n")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(source)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    ledger = f"{endpoint}/{schedule['id']}/ledger"
+    body = {"scope": "global", "key": "id", "run_id": first["last_result"]["run_id"]}
+    assert client.post(f"{ledger}/preview", headers=headers("b"), json=body).status_code == 404
+    preview = client.post(f"{ledger}/preview", headers=headers("a"), json=body)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["counts"]["added_rows"] == 2
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": preview.json()["token"]}).status_code == 400
+    assert client.post(f"{ledger}/commit", headers=headers("b"), json={"token": preview.json()["token"], "confirm": True}).status_code == 404
+    commit = client.post(f"{ledger}/commit", headers=headers("a"), json={"token": preview.json()["token"], "confirm": True})
+    assert commit.status_code == 200, commit.text
+    assert "reconciliation_ledger" not in commit.json()["schedule"]
+    assert "Alice" not in json.dumps(commit.json())
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": preview.json()["token"], "confirm": True}).status_code == 409
+    source.write_bytes(b"name,id\nALICIA,001\nCarol,003\n")
+    _make_automatic_schedule_due(commit.json()["schedule"])
+    second = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    changed = client.post(f"{ledger}/preview", headers=headers("a"), json={**body, "run_id": second["last_result"]["run_id"]})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["counts"] == {"added_rows": 1, "removed_rows": 1, "changed_rows": 1, "unchanged_rows": 0}
+    run_id = second["last_result"]["run_id"]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        output = main.OUTPUTS_DIR / f"{run_id}.csv"
+        original = desktop_vault.read_bytes(output)
+        desktop_vault.write_encrypted_bytes(output, b"name,id\nforged,001\n")
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": changed.json()["token"], "confirm": True}).status_code == 409
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        desktop_vault.write_encrypted_bytes(output, original)
+    another = client.post(f"{ledger}/preview", headers=headers("a"), json={**body, "run_id": second["last_result"]["run_id"]})
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": changed.json()["token"], "confirm": True}).status_code == 200
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": another.json()["token"], "confirm": True}).status_code == 409
+    remove = client.post(f"{ledger}/preview", headers=headers("a"), json={
+        "scope": "global", "key": "id", "remove_file": "single input",
+    })
+    assert remove.json()["counts"]["removed_rows"] == 2
+    assert client.post(f"{ledger}/commit", headers=headers("a"), json={"token": remove.json()["token"], "confirm": True}).status_code == 200
+    assert source.read_bytes() == b"name,id\nALICIA,001\nCarol,003\n"
+
+
+def test_reconciliation_global_and_per_file_key_boundaries():
+    from fbroom import strict_workflow, workflow_reconciliation
+    import pytest
+
+    table = strict_workflow.read_csv(b"id,value\n1,one\n")
+    ledger, _ = workflow_reconciliation.preview(None, "global", "id", "first", table)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="another ledger input"):
+        workflow_reconciliation.preview(ledger, "global", "id", "second", table)
+    separate, _ = workflow_reconciliation.preview(None, "file", "id", "first", table)
+    separate, _ = workflow_reconciliation.preview(separate, "file", "id", "second", table)
+    assert len(separate["files"]) == 2
+    duplicate = strict_workflow.read_csv(b"id,value\n1,one\n1,two\n")
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="unique, nonempty"):
+        workflow_reconciliation.preview(separate, "file", "id", "first", duplicate)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="cannot be changed"):
+        workflow_reconciliation.preview(separate, "global", "id", "first", table)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="columns changed"):
+        workflow_reconciliation.preview(separate, "file", "id", "first", strict_workflow.read_csv(b"id,other\n1,x\n"))
+    oversized = strict_workflow.WorkflowTable(["id", "value"], [[str(index), "x"] for index in range(10001)])
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="10,000 rows"):
+        workflow_reconciliation.preview(None, "file", "id", "large", oversized)
+
+
+def test_automatic_sqlite_reads_live_wal_without_changing_database(desktop, tmp_path):
+    import sqlite3
+    import hashlib
+
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    database = tmp_path / "live.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        connection.execute('CREATE TABLE "sales" (name TEXT, id TEXT)')
+        connection.execute('CREATE VIEW "view_sales" AS SELECT * FROM sales')
+        connection.execute('INSERT INTO sales VALUES (?, ?)', ("Alice", "001"))
+        connection.commit()
+        original = hashlib.sha256(database.read_bytes()).hexdigest()
+        endpoint = "/desktop/reusable-workflows/automatic-schedules"
+        inspected = client.post(f"{endpoint}/inspect-sqlite", headers=headers("a"), json={"path": str(database)})
+        assert inspected.status_code == 200 and inspected.json()["tables"] == ["sales"], inspected.text
+        assert client.post(f"{endpoint}/inspect-sqlite", headers=headers("b"), json={"path": str(database)}).status_code == 200
+        saved = client.post(endpoint, headers=headers("a"), json={
+            "workflow_id": workflow["id"], "inputs": [{"kind": "sqlite", "path": str(database), "table_name": "sales"}],
+            "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+        })
+        assert saved.status_code == 200, saved.text
+        connection.execute('INSERT INTO sales VALUES (?, ?)', ("Bob", "002"))
+        connection.commit()
+        _make_automatic_schedule_due(saved.json()["schedule"])
+        completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+        assert completed["last_result"]["status"] == "completed", completed
+        history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+        with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+            result = desktop_vault.read_bytes(Path(history[0]["output_path"]))
+        assert b"alice,001" in result and b"bob,002" in result
+        assert hashlib.sha256(database.read_bytes()).hexdigest() == original
+        assert connection.execute("SELECT COUNT(*) FROM sales").fetchone()[0] == 2
+    finally:
+        connection.close()
+
+
+def test_sqlite_table_rejects_views_blobs_and_missing_table(tmp_path):
+    import sqlite3
+    import pytest
+    from fbroom import workflow_sqlite, workflow_schedule_files
+
+    database = tmp_path / "input.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute('CREATE TABLE "safe""name" (id TEXT, value BLOB)')
+        connection.execute('INSERT INTO "safe""name" VALUES (?, ?)', ("1", b"secret"))
+        connection.execute('CREATE VIEW hidden AS SELECT * FROM "safe""name"')
+    assert workflow_sqlite.list_tables(str(database)) == ['safe"name']
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="BLOB"):
+        workflow_sqlite.snapshot(str(database), 'safe"name')
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="unavailable"):
+        workflow_sqlite.snapshot(str(database), "hidden")
+
+
+def test_sqlite_database_size_boundary(tmp_path):
+    import sqlite3
+    import pytest
+    from fbroom import workflow_sqlite, workflow_schedule_files
+
+    database = tmp_path / "boundary.sqlite"
+    try:
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("CREATE TABLE sample (id TEXT)")
+            connection.execute("INSERT INTO sample VALUES ('1')")
+            connection.commit()
+        finally:
+            connection.close()
+        with database.open("r+b") as file:
+            file.truncate(100 * 1024 * 1024)
+        assert database.stat().st_size == 100 * 1024 * 1024
+        assert workflow_sqlite.snapshot(str(database), "sample") == b"id\n1\n"
+        with database.open("r+b") as file:
+            file.truncate(100 * 1024 * 1024 + 1)
+        with pytest.raises(workflow_schedule_files.ScheduleFileError, match="exceeds 100 MiB"):
+            workflow_sqlite.snapshot(str(database), "sample")
+    finally:
+        database.unlink(missing_ok=True)
+
+
+def test_sqlite_snapshot_is_consistent_during_wal_write(tmp_path, monkeypatch):
+    import sqlite3
+    from fbroom import workflow_sqlite
+
+    database = tmp_path / "concurrent.sqlite"
+    writer = sqlite3.connect(database)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE sample (id TEXT)")
+        writer.execute("INSERT INTO sample VALUES ('1')")
+        writer.commit()
+        list_tables = workflow_sqlite._tables
+
+        def commit_during_read(connection):
+            writer.execute("INSERT INTO sample VALUES ('2')")
+            writer.commit()
+            return list_tables(connection)
+
+        monkeypatch.setattr(workflow_sqlite, "_tables", commit_during_read)
+        assert workflow_sqlite.snapshot(str(database), "sample") == b"id\n1\n"
+        monkeypatch.setattr(workflow_sqlite, "_tables", list_tables)
+        assert workflow_sqlite.snapshot(str(database), "sample") == b"id\n1\n2\n"
+    finally:
+        writer.close()
+
+
+def test_automatic_folder_join_detects_sqlite_table_changes(desktop, tmp_path):
+    import sqlite3
+
+    client, headers, upload = desktop
+    main_sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    right_sample, _ = upload("a", "regions.csv", b"id,region\n001,West\n")
+    base = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    joined = client.post(f"/desktop/reusable-workflows/{base['id']}/save-join-version", headers=headers("a"), json={
+        "source_path": right_sample, "left_key": "id", "right_key": "id", "join_type": "left",
+    }).json()["workflow"]
+    assert client.post(f"/desktop/reusable-workflows/{joined['id']}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    folder = tmp_path / "input"
+    folder.mkdir()
+    source = folder / "sales.csv"
+    source.write_bytes(b"name,id\nAlice,001\n")
+    old = datetime.now().timestamp() - 120
+    os.utime(source, (old, old))
+    database = tmp_path / "regions.db"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE regions (id TEXT, region TEXT)")
+        connection.execute("INSERT INTO regions VALUES ('001', 'West')")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": joined["id"], "inputs": [
+            {"kind": "folder", "path": str(folder), "sample_path": main_sample,
+             "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))},
+            {"kind": "sqlite", "path": str(database), "table_name": "regions"},
+        ], "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    _make_automatic_schedule_due(saved.json()["schedule"])
+    first = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert first["last_result"]["status"] == "completed", first
+    with sqlite3.connect(database) as connection:
+        connection.execute("UPDATE regions SET region='East'")
+    second = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert second["last_result"]["status"] == "completed", second
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        assert b"East" in desktop_vault.read_bytes(Path(history[0]["output_path"]))
+    assert source.read_bytes() == b"name,id\nAlice,001\n"
+
+
 def test_automatic_local_inputs_stop_on_schema_or_quality_and_deliver(desktop, tmp_path):
     client, headers, upload = desktop
     _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
@@ -2640,6 +3178,242 @@ def test_automatic_local_inputs_stop_on_schema_or_quality_and_deliver(desktop, t
     assert completed["state"] == "active" and completed["last_result"]["status"] == "completed"
     delivered = Path(completed["last_result"]["delivery_path"])
     assert delivered.parent == folder and delivered.read_bytes() == b"name,id\nbob,002\n"
+
+
+def test_automatic_large_csv_is_opt_in_and_keeps_output_bounded(desktop, tmp_path, monkeypatch):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"kind,value\nkeep,ok\n")
+    saved = client.post("/desktop/reusable-workflows", headers=headers("a"), json={
+        "name": "Large filtered CSV", "source_path": normalized,
+        "steps": [{"action": "delete_rows_where", "column": "kind", "params": {"equals": "drop"}}],
+    })
+    assert saved.status_code == 200, saved.text
+    workflow_id = saved.json()["workflow"]["id"]
+    assert client.post(f"/desktop/reusable-workflows/{workflow_id}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    source = tmp_path / "large.csv"
+    row = b"drop," + b"x" * 100_000 + b"\n"
+    with source.open("wb") as file:
+        file.write(b"kind,value\nkeep,ok\n")
+        for _ in range(211):
+            file.write(row)
+    assert source.stat().st_size > 20 * 1024 * 1024
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    body = {"workflow_id": workflow_id, "inputs": [{"kind": "local", "path": str(source)}],
+            "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            "interval_days": 1, "confirm": True}
+    assert client.post(endpoint, headers=headers("a"), json=body).status_code == 400
+    assert client.post(endpoint, headers=headers("b"), json={**body, "large_csv_inputs": True}).status_code == 404
+    monkeypatch.setattr(main.workflow_large_inputs, "check_resources", lambda paths, input_size=0: None)
+    saved = client.post(endpoint, headers=headers("a"), json={**body, "large_csv_inputs": True})
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    result = client.post(f"{endpoint}/tick", headers=headers("a"))
+    assert result.status_code == 200, result.text
+    assert result.json()["schedule"]["last_result"]["status"] == "completed"
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    run = next(item for item in history if item.get("automatic_schedule_id") == schedule["id"])
+    assert desktop_vault.read_bytes(Path(run["output_path"])) == b"kind,value\nkeep,ok\n"
+    assert not Path(run["output_path"]).exists()
+    assert desktop_vault.encrypted_path(Path(run["output_path"])).is_file()
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        snapshot = main.UPLOAD_DIR / run["input_name"]
+        assert not snapshot.exists() and desktop_vault.encrypted_path(snapshot).is_file()
+    other_history = client.get("/desktop/reusable-workflows/history", headers=headers("b")).json()["history"]
+    assert not any(item.get("automatic_schedule_id") == schedule["id"] for item in other_history)
+
+    folder = tmp_path / "input-folder"
+    folder.mkdir()
+    folder_file = source.rename(folder / source.name)
+    old = (datetime.now(timezone.utc) - timedelta(minutes=5)).timestamp()
+    os.utime(folder_file, (old, old))
+    folder_body = {**body, "large_csv_inputs": True, "inputs": [{
+        "kind": "folder", "path": str(folder), "sample_path": sample,
+        "folder_identity": main.workflow_schedule_files.folder_identity(str(folder)),
+    }]}
+    saved_folder = client.post(endpoint, headers=headers("a"), json=folder_body)
+    assert saved_folder.status_code == 200, saved_folder.text
+    folder_schedule = saved_folder.json()["schedule"]
+    _make_automatic_schedule_due(folder_schedule)
+    result = client.post(f"{endpoint}/tick", headers=headers("a"))
+    assert result.status_code == 200, result.text
+    assert result.json()["schedule"]["last_result"]["status"] == "completed"
+
+    with folder_file.open("wb") as file:
+        file.write(b"kind,value\n")
+        for _ in range(211):
+            file.write(b"keep," + b"x" * 100_000 + b"\n")
+    too_large_output = client.post(endpoint, headers=headers("a"), json={
+        **body, "large_csv_inputs": True, "inputs": [{"kind": "local", "path": str(folder_file)}],
+    })
+    assert too_large_output.status_code == 400 and "output exceeds the 20 MiB" in too_large_output.text
+
+
+def test_large_csv_boundaries_and_workflow_restrictions(tmp_path, monkeypatch):
+    from fbroom import strict_workflow, workflow_large_inputs, workflow_schedule_files
+
+    source = tmp_path / "boundary.csv"
+    with source.open("wb") as file:
+        file.truncate(workflow_large_inputs.MAX_INPUT_BYTES)
+    assert len(workflow_schedule_files.read_input(str(source), allow_large_csv=True)) == 100 * 1024 * 1024
+    with source.open("ab") as file:
+        file.write(b"x")
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="100 MiB"):
+        workflow_schedule_files.read_input(str(source), allow_large_csv=True)
+    source.unlink()
+    workflow = {"steps": [], "join_template": {"left_key": "id"}}
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="no joins"):
+        workflow_large_inputs.validate_workflow(workflow, [{"kind": "local"}])
+    workflow = {"steps": [{"action": "replace_values", "params": {}}]}
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="only trim"):
+        workflow_large_inputs.validate_workflow(workflow, [{"kind": "local"}])
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="too many cells"):
+        strict_workflow.read_csv(b"a,b\n1,2\n3,4\n", max_cells=3)
+    table = strict_workflow.WorkflowTable(columns=["a"], rows=[["x" * 100]])
+    monkeypatch.setattr(workflow_large_inputs, "MAX_OUTPUT_BYTES", 100)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="output exceeds"):
+        workflow_large_inputs.validate_output(table)
+    monkeypatch.setattr(workflow_large_inputs, "RESERVE_BYTES", 2**63)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="available memory"):
+        workflow_large_inputs.check_resources([tmp_path])
+    monkeypatch.setattr(workflow_large_inputs, "RESERVE_BYTES", 0)
+    monkeypatch.setattr(workflow_large_inputs, "WORKER_MEMORY_BYTES", 0)
+    monkeypatch.setattr(workflow_large_inputs, "MIN_AVAILABLE_DISK", 2**63)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="free space"):
+        workflow_large_inputs.check_resources([tmp_path])
+
+
+@pytest.mark.parametrize("delimiter,raw,steps", [
+    (",", b"kind,value,unused\nkeep, one ,a\ndrop, two ,b\nkeep, three ,c\n", [
+        {"action": "normalize", "column": "value", "params": {"case": "trim"}},
+        {"action": "delete_rows_where", "column": "kind", "params": {"equals": "drop"}},
+        {"action": "delete_row", "column": None, "params": {"row": 3}},
+        {"action": "rename", "column": "value", "params": {"new_name": "result"}},
+        {"action": "drop_column", "column": "unused", "params": {}},
+    ]),
+    ("\t", b'\xef\xbb\xbfkind\tvalue\nkeep\t"multi\nline"\ndrop\tvalue\n', [
+        {"action": "delete_rows_where", "column": "kind", "params": {"equals": "drop"}},
+    ]),
+])
+def test_large_csv_worker_matches_strict_engine(delimiter, raw, steps):
+    from fbroom import strict_workflow, workflow_large_inputs
+
+    original = strict_workflow.read_csv(raw, delimiter=delimiter)
+    expected, expected_steps = strict_workflow.apply_steps(original, steps)
+    result, peak = workflow_large_inputs.run_worker(raw, {
+        "delimiter": delimiter, "expected_columns": original.columns,
+        "mapping": {}, "steps": steps, "output": True,
+    })
+    assert base64.b64decode(result["content"]) == strict_workflow.write_csv(expected)
+    assert result["steps"] == expected_steps
+    assert result["input_rows"] == len(original.rows) and result["output_rows"] == len(expected.rows)
+    assert 0 < peak <= workflow_large_inputs.WORKER_MEMORY_BYTES
+
+
+def test_large_csv_worker_limits_and_size_aware_resources(tmp_path, monkeypatch):
+    from fbroom import strict_workflow, workflow_large_inputs as large
+
+    monkeypatch.setattr(large, "_available_memory", lambda: (900 * 1024**2, 900 * 1024**2))
+    large.check_resources([tmp_path], 20 * 1024**2)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="commit space"):
+        large.check_resources([tmp_path], 100 * 1024**2)
+    monkeypatch.setattr(large, "_available_memory", lambda: (700 * 1024**2, 2 * 1024**3))
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="available memory"):
+        large.check_resources([tmp_path], 100 * 1024**2)
+    monkeypatch.setattr(large, "WORKER_MEMORY_BYTES", 1024 * 1024)
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="worker"):
+        large.run_worker(b"a\n1\n", {"delimiter": ",", "output": True})
+
+
+def test_large_csv_worker_timeout_covers_blocked_input(monkeypatch):
+    import sys
+    import time
+    from fbroom import strict_workflow, workflow_large_inputs as large
+
+    original = large.subprocess.Popen
+    script = "import json, os, time; print(json.dumps({'ready': os.getpid()}), flush=True); time.sleep(30)"
+    monkeypatch.setattr(large, "WORKER_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(large.subprocess, "Popen", lambda command, **kwargs: original(
+        [sys.executable, "-c", script], **kwargs
+    ))
+    started = time.monotonic()
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="timed out"):
+        large.run_worker(b"x" * (1024 * 1024), {"delimiter": ",", "output": False})
+    assert time.monotonic() - started < 10
+
+
+@pytest.mark.parametrize("raw,message", [
+    (b"a,b\none\n", "has 1 fields"),
+    (b"a\n\xff\n", "UTF-8"),
+    (b"", "empty"),
+])
+def test_large_csv_worker_rejects_bad_inputs(raw, message):
+    from fbroom import strict_workflow, workflow_large_inputs
+
+    with pytest.raises(strict_workflow.WorkflowValidationError, match=message):
+        workflow_large_inputs.run_worker(raw, {"delimiter": ",", "output": False})
+
+
+def test_large_csv_worker_does_not_inherit_account_secrets(monkeypatch):
+    from fbroom import workflow_large_inputs as large
+
+    original = large.subprocess.Popen
+    monkeypatch.setenv("FALCONBROOM_DESKTOP_SECRET", "synthetic-secret")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "synthetic-key")
+
+    def checked(*args, **kwargs):
+        assert "FALCONBROOM_DESKTOP_SECRET" not in kwargs["env"]
+        assert "SUPABASE_SERVICE_ROLE_KEY" not in kwargs["env"]
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(large.subprocess, "Popen", checked)
+    result, _ = large.run_worker(b"a\n1\n", {"delimiter": ",", "output": False})
+    assert result["input_rows"] == 1
+
+
+def test_automatic_large_csv_full_100_mib(desktop, tmp_path):
+    from fbroom import strict_workflow, workflow_large_inputs
+
+    try:
+        workflow_large_inputs.check_resources([tmp_path], workflow_large_inputs.MAX_INPUT_BYTES)
+    except strict_workflow.WorkflowValidationError as error:
+        pytest.skip(str(error))
+    client, headers, upload = desktop
+    _, normalized = upload("a", "sample.csv", b"kind,value\nkeep,ok\n")
+    saved = client.post("/desktop/reusable-workflows", headers=headers("a"), json={
+        "name": "Full-size CSV", "source_path": normalized,
+        "steps": [{"action": "delete_rows_where", "column": "kind", "params": {"equals": "drop"}}],
+    })
+    assert saved.status_code == 200, saved.text
+    workflow_id = saved.json()["workflow"]["id"]
+    assert client.post(f"/desktop/reusable-workflows/{workflow_id}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
+    source = tmp_path / "full-size.csv"
+    header = b"kind,value\nkeep,ok\n"
+    row = b"drop," + b"x" * 100_000 + b"\n"
+    count, remainder = divmod(workflow_large_inputs.MAX_INPUT_BYTES - len(header), len(row))
+    with source.open("xb") as file:
+        file.write(header)
+        for _ in range(count):
+            file.write(row)
+        assert remainder >= 6
+        file.write(b"drop," + b"x" * (remainder - 6) + b"\n")
+    assert source.stat().st_size == 100 * 1024**2
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow_id, "inputs": [{"kind": "local", "path": str(source)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "large_csv_inputs": True, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    _make_automatic_schedule_due(schedule)
+    tick = client.post(f"{endpoint}/tick", headers=headers("a"))
+    assert tick.status_code == 200, tick.text
+    assert tick.json()["schedule"]["last_result"]["status"] == "completed", tick.text
+    history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    run = next(item for item in history if item.get("automatic_schedule_id") == schedule["id"])
+    assert desktop_vault.read_bytes(Path(run["output_path"])) == header
+    source.unlink()
 
 
 def test_automatic_interruption_never_retries_without_user_action(desktop):

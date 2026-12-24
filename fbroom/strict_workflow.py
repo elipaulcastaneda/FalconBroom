@@ -175,7 +175,7 @@ def read_parquet(data: bytes) -> WorkflowTable:
 
 def read_csv(data: bytes, *, max_bytes: int = 20 * 1024 * 1024,
              max_rows: int = 100_000, max_columns: int = 200,
-             delimiter: str = ",") -> WorkflowTable:
+             delimiter: str = ",", max_cells: int | None = None) -> WorkflowTable:
     if len(data) > max_bytes:
         raise WorkflowValidationError("The CSV file exceeds the supported size.")
     try:
@@ -201,6 +201,8 @@ def read_csv(data: bytes, *, max_bytes: int = 20 * 1024 * 1024,
                 )
             if len(rows) >= max_rows:
                 raise WorkflowValidationError("The CSV file has too many rows.")
+            if max_cells is not None and (len(rows) + 1) * len(columns) > max_cells:
+                raise WorkflowValidationError("The CSV file has too many cells.")
             rows.append(row)
     except StopIteration as error:
         raise WorkflowValidationError("The CSV file is empty.") from error
@@ -223,8 +225,6 @@ def _column_names(value: Any, *, optional: bool = False) -> list[str]:
 
 
 def validate_steps(steps: Any, input_columns: list[str]) -> list[dict]:
-    from . import strict_transforms, workflow_source_actions
-
     if not isinstance(steps, list):
         raise WorkflowValidationError("Workflow steps must be a list.")
     if len(steps) > 100:
@@ -232,6 +232,7 @@ def validate_steps(steps: Any, input_columns: list[str]) -> list[dict]:
     columns = list(input_columns)
     checked = []
     pivoted = False
+    basic_actions = {"normalize", "deduplicate", "drop_column", "rename", "delete_row", "delete_rows_where", "insert_row", "insert_column"}
     for index, step in enumerate(steps, start=1):
         if not isinstance(step, dict) or set(step) - {"action", "column", "params"}:
             raise WorkflowValidationError(f"Step {index} has an invalid shape.")
@@ -241,10 +242,16 @@ def validate_steps(steps: Any, input_columns: list[str]) -> list[dict]:
                 and "condition" in steps[index - 2]["params"]
                 and steps[index - 2]["params"]["condition"] == step["params"].get("condition")):
             raise WorkflowValidationError(f"Step {index} follows an expanded conditional action that cannot be imported safely.")
-        step = workflow_source_actions.source_conditional(step, columns, index)
+        if step.get("action") == "conditional":
+            from . import workflow_source_actions
+            step = workflow_source_actions.source_conditional(step, columns, index)
         action = step.get("action")
-        if not isinstance(action, str) or action not in {"normalize", "deduplicate", "drop_column", "rename", "delete_row", "delete_rows_where", "insert_row", "insert_column"} | strict_transforms.ACTIONS:
+        if not isinstance(action, str):
             raise WorkflowValidationError(f"Step {index} uses an unsupported action: {action!r}.")
+        if action not in basic_actions:
+            from . import strict_transforms
+            if action not in strict_transforms.ACTIONS:
+                raise WorkflowValidationError(f"Step {index} uses an unsupported action: {action!r}.")
         if pivoted:
             raise WorkflowValidationError(f"Step {index} cannot follow a pivot; the pivot must be the last step.")
         params = step.get("params")
@@ -286,7 +293,7 @@ def validate_steps(steps: Any, input_columns: list[str]) -> list[dict]:
                     or params["new_name"] in columns or len(columns) >= 200):
                 raise WorkflowValidationError(f"Step {index} needs a valid column position and unique header.")
             columns.insert(params["position"] - 1, params["new_name"])
-        elif action in strict_transforms.ACTIONS:
+        elif action not in basic_actions:
             columns = strict_transforms.validate(action, index, names, params, columns)
             pivoted = action == "pivot"
         elif params:

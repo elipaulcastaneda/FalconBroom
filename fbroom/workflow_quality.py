@@ -9,7 +9,7 @@ import math
 import re
 from collections import Counter
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any
 
 from .strict_workflow import WorkflowFormula, WorkflowValidationError, WorkflowTable, text_value
@@ -26,6 +26,8 @@ _RULE_FIELDS = {
     "allowed_values": {"type", "severity", "column", "values"},
     "number_range": {"type", "severity", "column", "min", "max"},
     "date_range": {"type", "severity", "column", "format", "min", "max"},
+    "column_compare": {"type", "severity", "column", "other_column", "operator", "tolerance"},
+    "total_matches": {"type", "severity", "column", "other_column", "expected", "tolerance"},
 }
 _DATE_FORMATS = {"YYYY-MM-DD": "%Y-%m-%d", "MM/DD/YYYY": "%m/%d/%Y", "DD/MM/YYYY": "%d/%m/%Y"}
 _COLUMN_RULE_OPTIONS = {"max_failure_percent", "formula_policy"}
@@ -59,6 +61,22 @@ def _decimal(value: Any, label: str) -> Decimal:
     return number
 
 
+def _financial_decimal(value: Any) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise ValueError("Invalid financial number")
+    text = str(value).strip()
+    if not text or len(text) > 40:
+        raise ValueError("Invalid financial number")
+    try:
+        number = Decimal(text)
+    except InvalidOperation as error:
+        raise ValueError("Invalid financial number") from error
+    if (not number.is_finite() or number.copy_abs() > Decimal("1e15")
+            or number.as_tuple().exponent < -6 or len(number.as_tuple().digits) > 22):
+        raise ValueError("Financial numbers must have at most six decimal places and magnitude 1e15")
+    return number
+
+
 def validate_rules(rules: Any, columns: list[str]) -> list[dict]:
     """Return normalized rules or raise WorkflowValidationError."""
     if not isinstance(rules, list) or len(rules) > MAX_RULES:
@@ -69,7 +87,7 @@ def validate_rules(rules: Any, columns: list[str]) -> list[dict]:
         if not isinstance(rule, dict) or not isinstance(rule.get("type"), str) or rule["type"] not in _RULE_FIELDS:
             raise WorkflowValidationError(f"{label} has an unsupported type.")
         kind = rule["type"]
-        supported = _RULE_FIELDS[kind] | (_COLUMN_RULE_OPTIONS if kind not in {"min_rows", "max_rows"} else set())
+        supported = _RULE_FIELDS[kind] | (_COLUMN_RULE_OPTIONS if kind not in {"min_rows", "max_rows", "column_compare", "total_matches"} else set())
         if set(rule) - supported:
             raise WorkflowValidationError(f"{label} has unsupported settings.")
         severity = rule.get("severity", "block")
@@ -86,6 +104,33 @@ def validate_rules(rules: Any, columns: list[str]) -> list[dict]:
             if not isinstance(column, str) or column not in columns:
                 raise WorkflowValidationError(f"{label} refers to a column that is not in the workflow output.")
             clean["column"] = column
+            if kind in {"column_compare", "total_matches"}:
+                other = rule.get("other_column")
+                if kind == "column_compare" or other is not None:
+                    if not isinstance(other, str) or other not in columns or other == column:
+                        raise WorkflowValidationError(f"{label} needs a different existing comparison column.")
+                    clean["other_column"] = other
+                if kind == "column_compare":
+                    if rule.get("operator") not in {"equal", "at_most", "at_least"}:
+                        raise WorkflowValidationError(f"{label} needs a supported comparison.")
+                    clean["operator"] = rule["operator"]
+                else:
+                    if (other is None) == ("expected" not in rule):
+                        raise WorkflowValidationError(f"{label} needs either an expected total or a comparison column.")
+                    if "expected" in rule:
+                        try:
+                            clean["expected"] = str(_financial_decimal(rule["expected"]))
+                        except ValueError as error:
+                            raise WorkflowValidationError(f"{label} needs a valid expected total.") from error
+                try:
+                    tolerance = _financial_decimal(rule.get("tolerance", "0"))
+                    if tolerance < 0:
+                        raise ValueError("Negative tolerance")
+                    clean["tolerance"] = str(tolerance)
+                except ValueError as error:
+                    raise WorkflowValidationError(f"{label} needs a nonnegative numeric tolerance.") from error
+                normalized.append(clean)
+                continue
             if "max_failure_percent" in rule:
                 threshold = _decimal(rule["max_failure_percent"], f"{label} failure threshold")
                 if not 0 <= threshold <= 100:
@@ -173,6 +218,51 @@ def evaluate_rules(rules: list[dict], table: WorkflowTable, formula_values: dict
         if kind == "max_rows":
             if row_count > rule["value"]:
                 findings.append(_finding(index, rule, [], f"Output has {row_count} rows; at most {rule['value']} expected."))
+            continue
+        if kind in {"column_compare", "total_matches"}:
+            columns = [rule["column"]] + ([rule["other_column"]] if "other_column" in rule else [])
+            if any(name not in positions for name in columns):
+                findings.append(_finding(index, rule, [], "A financial comparison column is missing from the output."))
+                continue
+            invalid, mismatched = [], []
+            totals = [Decimal(0) for _ in columns]
+            with localcontext() as context:
+                context.prec = 50
+                for row_number, row in enumerate(table.rows, start=2):
+                    try:
+                        values = [_financial_decimal(row[positions[name]]) for name in columns]
+                    except ValueError:
+                        invalid.append(row_number)
+                        continue
+                    if kind == "total_matches":
+                        totals = [total + value for total, value in zip(totals, values)]
+                    else:
+                        difference = values[0] - values[1]
+                        tolerance = Decimal(rule["tolerance"])
+                        match = {
+                            "equal": abs(difference) <= tolerance,
+                            "at_most": difference <= tolerance,
+                            "at_least": difference >= -tolerance,
+                        }[rule["operator"]]
+                        if not match:
+                            mismatched.append(row_number)
+                if kind == "column_compare" and mismatched and invalid:
+                    failed = sorted(invalid + mismatched)
+                    findings.append(_finding(
+                        index, rule, failed,
+                        f"{len(mismatched)} row(s) do not meet the numeric column comparison; "
+                        f"{len(invalid)} row(s) have missing, formula or invalid financial values.",
+                    ))
+                elif invalid:
+                    findings.append(_finding(index, rule, invalid,
+                                             f"{len(invalid)} row(s) have missing, formula or invalid financial values; comparison was incomplete."))
+                elif kind == "total_matches":
+                    target = totals[1] if len(totals) == 2 else Decimal(rule["expected"])
+                    if abs(totals[0] - target) > Decimal(rule["tolerance"]):
+                        findings.append(_finding(index, rule, [], "The financial totals differ by more than the allowed tolerance."))
+                elif mismatched:
+                    findings.append(_finding(index, rule, mismatched,
+                                             f"{len(mismatched)} row(s) do not meet the numeric column comparison."))
             continue
         col = positions.get(rule["column"])
         if col is None:

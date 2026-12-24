@@ -6,7 +6,7 @@ import stat
 import uuid
 from pathlib import Path
 
-from . import workflow_delivery_windows
+from . import strict_workflow, workflow_delivery_windows, workflow_large_inputs
 
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -34,7 +34,7 @@ def _check_open_file(file, expected: Path) -> None:
         raise ScheduleFileError("The selected file or folder was redirected.")
 
 
-def local_path(value: str, *, directory: bool) -> Path:
+def local_path(value: str, *, directory: bool, suffixes=None) -> Path:
     if not isinstance(value, str) or not value or len(value) > 1024 or "\x00" in value:
         raise ScheduleFileError("Choose a valid local path.")
     path = Path(value)
@@ -52,28 +52,35 @@ def local_path(value: str, *, directory: bool) -> Path:
             raise ScheduleFileError("Choose a file or folder on a local fixed or removable drive.")
         if directory and not resolved.is_dir():
             raise ScheduleFileError("The selected delivery folder is unavailable.")
-        if not directory and (not resolved.is_file() or resolved.suffix.lower() not in INPUT_SUFFIXES):
+        if not directory and (not resolved.is_file() or resolved.suffix.lower() not in (INPUT_SUFFIXES if suffixes is None else suffixes)):
             raise ScheduleFileError("Choose a supported local input file.")
     except OSError as error:
         raise ScheduleFileError("The selected local file or folder is unavailable.") from error
     return resolved
 
 
-def read_input(value: str) -> bytes:
+def read_input(value: str, *, allow_large_csv: bool = False, resource_check=None) -> bytes:
     path = local_path(value, directory=False)
+    limit = (workflow_large_inputs.MAX_INPUT_BYTES
+             if allow_large_csv and path.suffix.lower() in {".csv", ".tsv"} else MAX_BYTES)
+    label = "100" if limit != MAX_BYTES else "20"
     try:
         with path.open("rb") as file:
             _check_open_file(file, path)
             before = os.fstat(file.fileno())
-            if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES:
-                raise ScheduleFileError("The selected input is not a supported file or exceeds 20 MiB.")
-            data = file.read(MAX_BYTES + 1)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                raise ScheduleFileError(f"The selected input is not a supported file or exceeds {label} MiB.")
+            if resource_check is not None:
+                resource_check(before.st_size)
+            data = file.read(limit + 1)
             after = os.fstat(file.fileno())
-        if not data or len(data) > MAX_BYTES:
-            raise ScheduleFileError("The selected input is empty or exceeds 20 MiB.")
+        if not data or len(data) > limit:
+            raise ScheduleFileError(f"The selected input is empty or exceeds {label} MiB.")
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise ScheduleFileError("The selected input changed while it was being read.")
         return data
+    except strict_workflow.WorkflowValidationError as error:
+        raise ScheduleFileError(str(error)) from error
     except OSError as error:
         raise ScheduleFileError("Could not read the selected local input.") from error
 

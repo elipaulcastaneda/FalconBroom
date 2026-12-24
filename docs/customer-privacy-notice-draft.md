@@ -1,6 +1,6 @@
 # FalconBroom Privacy Notice (Draft)
 
-Last updated: November 17, 2026
+Last updated: December 23, 2026
 
 This draft is provided for review and has not been finalized.
 
@@ -113,10 +113,38 @@ account-scoped workspace. A schedule includes the approved workflow version,
 selected local file paths or protected uploads, worksheet selections, column
 mappings, timing, and any chosen local delivery folder. While the desktop app
 is open, you are signed in, and online account verification succeeds, it reads
-the exact selected files and runs due schedules locally; a run already started
+authorized files or scans chosen folders and runs due schedules locally; a run already started
 may finish after sign-out. Successfully
 read local inputs are copied into the encrypted workspace on each attempt, and
 those snapshots are retained. Run history and outputs are encrypted there.
+Folder scans do not include subfolders; they process whole-file snapshots.
+A schedule may also read an ordinary table from a
+local SQLite database in a read-only transaction. SQLite may use or create a
+shared-memory file beside a live database. These checks occur only while the
+app is open and signed in; they are not an always-running background service.
+
+An optional reconciliation ledger records the selected key column, output
+column names, input identifiers and hashes of keys and rows in the encrypted
+account workspace. You preview and confirm changes; it is not automatically
+updated. Removing the schedule also removes its ledger, but not existing
+snapshots, outputs, history or copies elsewhere. A schedule's retention review
+can identify eligible runs and recorded snapshots for separately confirmed
+deletion; nothing is deleted automatically and not all older snapshots are
+discoverable. Originals, deliveries, backups and filesystem remnants remain.
+
+An optional automatic change report retains a separate encrypted,
+account-scoped baseline containing the selected key, column names, input
+identifiers, and hashes of output keys and rows. Counts are recorded in run
+history; full outputs are still produced. This baseline advances automatically
+after a successful report, unlike the manually confirmed reconciliation ledger.
+Removing the schedule removes its baseline but not its run history or outputs.
+
+Optional freshness checks use local file modification times or the newest
+supported file in an authorized folder; they do not prove completeness.
+Optional relationship warnings count unmatched rows in saved joins. Windows
+notifications can be enabled separately for each schedule and use a generic
+message without workflow names, paths or row values. Windows may retain these
+notifications after sign-out and its settings may prevent them from appearing.
 If you explicitly choose local delivery, either an unencrypted output copy or
 an AES-256 encrypted ZIP is written to that folder, which may be synced or
 accessible to other software. ZIP filenames and entry names remain visible.
@@ -294,6 +322,18 @@ supported processing routes. In the account-isolated source revision, existing
 shared files and the legacy text-generated default output are not migrated or
 assigned on startup. Back up your workspace before upgrading. Earlier installers
 do not necessarily include these protections.
+
+For the opt-in large scheduled CSV/TSV mode, the desktop backend reads the
+authorized input and retains the account and vault operations. A separate
+Windows job-limited worker receives plaintext input and workflow options over
+local anonymous pipes and returns the result for vault storage. The worker is
+limited to 256 MiB of job memory but is not a security sandbox; plaintext also
+exists in memory in the parent and worker during processing. The app removes
+its FalconBroom- and Supabase-prefixed environment variables from the child,
+but other inherited environment settings and same-user access remain relevant.
+The limit applies only to this worker, not to the app's total memory use.
+The input limit is 100 MiB and the output limit is 20 MiB, subject to further
+format, workflow and resource limits.
 
 For managed Source and Joins CSV outputs, the updated desktop app uses a
 bounded in-memory buffer when possible. Larger CSVs and other supported output

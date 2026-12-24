@@ -5,6 +5,7 @@ import WorkflowTestCases from './WorkflowTestCases'
 import AutomaticWorkflowSchedules from './AutomaticWorkflowSchedules'
 import BranchGraphEditor from './BranchGraphEditor'
 import WorkflowEvidence from './WorkflowEvidence'
+import FinancialMatchCounts from './FinancialMatchCounts'
 
 async function jsonRequest(request, url, options) {
   const response = await request(url, options)
@@ -37,6 +38,8 @@ function describeRule(rule) {
     case 'allowed_values': return `${tag}: ${rule.column} is one of ${rule.values.length} allowed values`
     case 'number_range': return `${tag}: ${rule.column} is a number${rule.min != null ? ` ≥ ${rule.min}` : ''}${rule.max != null ? ` ≤ ${rule.max}` : ''}`
     case 'date_range': return `${tag}: ${rule.column} is a ${rule.format} date${rule.min != null ? ` on or after ${rule.min}` : ''}${rule.max != null ? ` on or before ${rule.max}` : ''}`
+    case 'column_compare': return `${tag}: ${rule.column} ${rule.operator.replaceAll('_', ' ')} ${rule.other_column} within ${rule.tolerance}`
+    case 'total_matches': return `${tag}: total of ${rule.column} matches ${rule.other_column ? `total of ${rule.other_column}` : rule.expected} within ${rule.tolerance}`
     case 'min_rows': return `${tag}: at least ${rule.value} output rows`
     default: return `${tag}: at most ${rule.value} output rows`
   }
@@ -47,6 +50,7 @@ function QualityFindings({ findings }) {
   return <ul>{findings.map((item, index) => <li key={index}>
     <strong>{item.severity === 'block' ? 'Stops the run unless you continue' : 'Warning'}:</strong> {item.output_name ? `Output ${item.output_name}: ` : ''}{item.sheet_name ? `Worksheet ${item.sheet_name}: ` : ''}{item.message}
     {item.sample_rows?.length > 0 && ` First affected rows: ${item.sample_rows.join(', ')}.`}
+    {item.type === 'financial_match' && <FinancialMatchCounts counts={item.counts} />}
   </li>)}</ul>
 }
 
@@ -193,6 +197,11 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const [leftKey, setLeftKey] = useState('')
   const [rightKey, setRightKey] = useState('')
   const [joinType, setJoinType] = useState('left')
+  const [matchStage, setMatchStage] = useState('1')
+  const [matchLeftAmount, setMatchLeftAmount] = useState('')
+  const [matchRightAmount, setMatchRightAmount] = useState('')
+  const [matchTolerance, setMatchTolerance] = useState('0')
+  const [matchSeverity, setMatchSeverity] = useState('block')
   const [joinInputWorkflow, setJoinInputWorkflow] = useState('')
   const [additionalJoins, setAdditionalJoins] = useState([])
   const [editJoins, setEditJoins] = useState(false)
@@ -221,6 +230,10 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const [ruleDateFormat, setRuleDateFormat] = useState('YYYY-MM-DD')
   const [ruleThreshold, setRuleThreshold] = useState('')
   const [ruleFormulaPolicy, setRuleFormulaPolicy] = useState('legacy')
+  const [ruleOtherColumn, setRuleOtherColumn] = useState('')
+  const [ruleComparison, setRuleComparison] = useState('equal')
+  const [ruleTotalMode, setRuleTotalMode] = useState('expected')
+  const [ruleTolerance, setRuleTolerance] = useState('0')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [encrypted, setEncrypted] = useState(false)
@@ -359,7 +372,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       }
     }).catch(err => { if (active) setError(err.message) })
     return () => { active = false }
-  }, [request])
+  }, [request, scheduleRevision])
 
   async function uploadFile() {
     setError('')
@@ -477,18 +490,47 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
     }
   }
 
+  async function saveFinancialMatch(remove = false) {
+    setBusy(true)
+    setError('')
+    try {
+      if (!remove && (!matchLeftAmount.trim() || !matchRightAmount.trim() || !matchTolerance.trim())) {
+        throw new Error('Choose both amount columns and a tolerance.')
+      }
+      const saved = await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(selected)}/save-financial-match-version`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ stage: Number(matchStage), rule: remove ? null : {
+          left_amount: matchLeftAmount, right_amount: matchRightAmount,
+          tolerance: matchTolerance.trim(), severity: matchSeverity,
+        } }),
+      })
+      await refresh()
+      setSelected(saved.workflow.id)
+      applyJoinTemplate(saved.workflow)
+      setReview(null)
+      setUploadedPath('')
+      setInputColumns([])
+      setScheduleHint('The financial matching change was saved as a new draft. Approve it before use.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function addQualityRule() {
     const needsColumn = !['min_rows', 'max_rows'].includes(ruleType)
     if (needsColumn && !ruleColumn.trim()) { setError('Enter the output column the rule checks.'); return }
     const rule = { type: ruleType, severity: ruleSeverity }
     if (ruleSheet) rule.sheet_name = ruleSheet
     if (needsColumn) rule.column = ruleColumn.trim()
-    if (needsColumn && ruleThreshold.trim()) {
+    const financial = ['column_compare', 'total_matches'].includes(ruleType)
+    if (needsColumn && !financial && ruleThreshold.trim()) {
       const percent = Number(ruleThreshold)
       if (!Number.isFinite(percent) || percent < 0 || percent > 100) { setError('Enter a failure threshold between 0 and 100 percent.'); return }
       rule.max_failure_percent = ruleThreshold.trim()
     }
-    if (needsColumn && ruleFormulaPolicy !== 'legacy') rule.formula_policy = ruleFormulaPolicy
+    if (needsColumn && !financial && ruleFormulaPolicy !== 'legacy') rule.formula_policy = ruleFormulaPolicy
     if (ruleType === 'min_rows' || ruleType === 'max_rows') {
       const value = Number(ruleValue)
       if (!Number.isInteger(value) || value < 0) { setError('Enter a whole number of rows.'); return }
@@ -504,6 +546,17 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       rule.format = ruleDateFormat
       if (ruleMin.trim()) rule.min = ruleMin.trim()
       if (ruleMax.trim()) rule.max = ruleMax.trim()
+    } else if (financial) {
+      if (!ruleTolerance.trim()) { setError('Enter a nonnegative tolerance.'); return }
+      rule.tolerance = ruleTolerance.trim()
+      if (ruleType === 'column_compare' || ruleTotalMode === 'column') {
+        if (!ruleOtherColumn.trim() || ruleOtherColumn.trim() === ruleColumn.trim()) { setError('Choose a different comparison column.'); return }
+        rule.other_column = ruleOtherColumn.trim()
+      } else {
+        if (!ruleValue.trim()) { setError('Enter the expected total.'); return }
+        rule.expected = ruleValue.trim()
+      }
+      if (ruleType === 'column_compare') rule.operator = ruleComparison
     }
     setError('')
     setDraftRules(current => [...current, rule])
@@ -569,6 +622,11 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   }
 
   function applyJoinTemplate(item) {
+    setMatchStage('1')
+    setMatchLeftAmount('')
+    setMatchRightAmount('')
+    setMatchTolerance('0')
+    setMatchSeverity('block')
     const template = item?.join_template
     setEditJoins(false)
     setJoinEnabled(Boolean(template))
@@ -1136,6 +1194,25 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         {workflow.join_template?.input_workflow && <p>Input 2 cleaning: {workflow.join_template.input_workflow.name}, version {workflow.join_template.input_workflow.version} (saved snapshot).</p>}
         {(workflow.additional_join_templates || []).map((stage, index) => <p key={index}>Saved join {index + 2}: {stage.left_key} to input {index + 3} {stage.right_key} ({stage.join_type}). Required columns: {stage.expected_columns.join(', ')}.</p>)}
         {(workflow.additional_join_templates || []).map((stage, index) => stage.input_workflow && <p key={`clean-${index}`}>Input {index + 3} cleaning: {stage.input_workflow.name}, version {stage.input_workflow.version} (saved snapshot).</p>)}
+        {(workflow.financial_matches || []).map(item => <p key={item.stage}>
+          Join {item.stage} financial match: {item.rule.left_amount} against {item.rule.right_amount}; tolerance {item.rule.tolerance}; {item.rule.severity}.
+        </p>)}
+        {workflow.status === 'approved' && workflow.join_template && <details>
+          <summary>Financial matching for a new version</summary>
+          <p>Match the saved join keys exactly and compare amounts in the same currency or unit. Missing or duplicate keys, invalid amounts and differences are reported. The existing join still rejects duplicate right-side keys even if the check is set to warn.</p>
+          <label>Saved join <select value={matchStage} disabled={busy} onChange={event => setMatchStage(event.target.value)}>
+            {[workflow.join_template, ...(workflow.additional_join_templates || [])].map((stage, index) =>
+              <option key={index} value={index + 1}>Join {index + 1}: {stage.left_key} to {stage.right_key}</option>)}
+          </select></label>
+          <label>Amount column before this join <input value={matchLeftAmount} disabled={busy} onChange={event => setMatchLeftAmount(event.target.value)} /></label>
+          <label>Amount column in the joined input <input value={matchRightAmount} disabled={busy} onChange={event => setMatchRightAmount(event.target.value)} /></label>
+          <label>Allowed difference <input value={matchTolerance} disabled={busy} onChange={event => setMatchTolerance(event.target.value)} /></label>
+          <label>If it fails <select value={matchSeverity} disabled={busy} onChange={event => setMatchSeverity(event.target.value)}>
+            <option value="block">Block unless manually overridden</option><option value="warn">Warn only</option>
+          </select></label>
+          <button disabled={busy} onClick={() => saveFinancialMatch()}>Save or replace check in a new draft</button>
+          {(workflow.financial_matches || []).some(item => item.stage === Number(matchStage)) && <button disabled={busy} onClick={() => saveFinancialMatch(true)}>Remove this check in a new draft</button>}
+        </details>}
         {workflow.steps.length
           ? <ol>{workflow.steps.map((step, index) => <li key={index}>{describeStep(step)}</li>)}</ol>
           : <p>No initial cleaning steps. Input values pass through before any joins or later steps; output column names follow the selected mappings.</p>}
@@ -1270,6 +1347,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             <option value="allowed_values">Column only has allowed values</option>
             <option value="number_range">Column is a number within a range</option>
             <option value="date_range">Column is a valid date, optionally within a range</option>
+            <option value="column_compare">Compare two numeric columns in each row</option>
+            <option value="total_matches">Reconcile a column total</option>
             <option value="min_rows">Output has at least N rows</option>
             <option value="max_rows">Output has at most N rows</option>
           </select></label>
@@ -1288,7 +1367,19 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             <label>Earliest date (optional) <input value={ruleMin} disabled={busy} onChange={event => setRuleMin(event.target.value)} /></label>
             <label>Latest date (optional) <input value={ruleMax} disabled={busy} onChange={event => setRuleMax(event.target.value)} /></label>
           </div>}
-          {!['min_rows', 'max_rows'].includes(ruleType) && <div>
+          {ruleType === 'column_compare' && <label>Comparison <select value={ruleComparison} disabled={busy} onChange={event => setRuleComparison(event.target.value)}>
+            <option value="equal">Equals</option><option value="at_most">Is at most</option><option value="at_least">Is at least</option>
+          </select></label>}
+          {ruleType === 'total_matches' && <label>Compare total with <select value={ruleTotalMode} disabled={busy} onChange={event => setRuleTotalMode(event.target.value)}>
+            <option value="expected">Expected amount</option><option value="column">Total of another column</option>
+          </select></label>}
+          {(ruleType === 'column_compare' || (ruleType === 'total_matches' && ruleTotalMode === 'column')) && <label>Other numeric column <input value={ruleOtherColumn} list="rule-columns" disabled={busy} onChange={event => setRuleOtherColumn(event.target.value)} /></label>}
+          {ruleType === 'total_matches' && ruleTotalMode === 'expected' && <label>Expected total <input value={ruleValue} disabled={busy} onChange={event => setRuleValue(event.target.value)} /></label>}
+          {['column_compare', 'total_matches'].includes(ruleType) && <div>
+            <label>Allowed difference <input value={ruleTolerance} disabled={busy} onChange={event => setRuleTolerance(event.target.value)} /></label>
+            <p>Use plain numbers in the same currency or unit, with up to six decimal places. Empty, invalid and formula values fail this check rather than being skipped.</p>
+          </div>}
+          {!['min_rows', 'max_rows', 'column_compare', 'total_matches'].includes(ruleType) && <div>
             <label>Allowed failure percentage (optional, 0–100) <input type="number" min="0" max="100" step="any" value={ruleThreshold} disabled={busy} onChange={event => setRuleThreshold(event.target.value)} /></label>
             <p>A rule fails when its failure percentage exceeds this limit. Empty values are excluded except for the non-empty rule; skipped and uncalculated formulas are excluded.</p>
             <label>Formula values <select value={ruleFormulaPolicy} disabled={busy} onChange={event => setRuleFormulaPolicy(event.target.value)}>
@@ -1679,6 +1770,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <div>Version {run.workflow_version} · Input: {run.input_name}</div>
           {run.automatic_schedule_id && <div>Automatic schedule: {run.automatic_schedule_id}</div>}
           {run.automatic_input_names && <div>Scheduled input files: {run.automatic_input_names.join(', ')}</div>}
+          {run.change_report && <div>Change report for {run.change_report.input}: {run.change_report.counts.added_rows} added, {run.change_report.counts.changed_rows} changed, {run.change_report.counts.removed_rows} removed, {run.change_report.counts.unchanged_rows} unchanged.</div>}
           <div>Started: {new Date(run.started_at).toLocaleString()}</div>
           {run.finished_at && <div>Finished: {new Date(run.finished_at).toLocaleString()}</div>}
           {run.status === 'completed' && <div>{run.input_rows} input rows{run.output_manifest?.length ? ' (named outputs below)' : ` → ${run.output_rows} output rows`}</div>}

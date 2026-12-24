@@ -7,6 +7,62 @@ from fbroom.strict_workflow import WorkflowFormula, WorkflowTable, WorkflowValid
 COLUMNS = ["id", "status", "amount"]
 
 
+def test_financial_rules_compare_exact_totals_and_rows():
+    table = WorkflowTable(["sales", "deposits"], [["0.1", "0.10"], ["0.2", "0.19"]])
+    rules = quality.validate_rules([
+        {"type": "column_compare", "column": "sales", "other_column": "deposits", "operator": "equal", "tolerance": "0.01", "severity": "warn"},
+        {"type": "total_matches", "column": "sales", "expected": "0.30"},
+        {"type": "total_matches", "column": "sales", "other_column": "deposits", "tolerance": "0.009"},
+    ], table.columns)
+    findings = quality.evaluate_rules(rules, table)
+    assert len(findings) == 1 and findings[0]["type"] == "total_matches"
+    assert findings[0]["severity"] == "block"
+    assert "0.29" not in repr(findings)
+    table.rows[1][1] = "0.18"
+    assert quality.evaluate_rules(rules, table)[0]["sample_rows"] == [3]
+
+
+def test_financial_rules_fail_closed_for_invalid_values_and_settings():
+    columns = ["sales", "deposits"]
+    rule = {"type": "total_matches", "column": "sales", "expected": "1"}
+    for bad in ({"other_column": "deposits"}, {"expected": "1e-100"}, {"tolerance": "-1"}):
+        with pytest.raises(WorkflowValidationError):
+            quality.validate_rules([{**rule, **bad}], columns)
+    checked = quality.validate_rules([rule], columns)
+    for value in ("", "NaN", "1e-100", "1e9999999", "-1e9999999", WorkflowFormula("=1")):
+        findings = quality.evaluate_rules(checked, WorkflowTable(columns, [[value, "1"]]))
+        assert findings[0]["severity"] == "block" and findings[0]["sample_rows"] == [2]
+    with pytest.raises(WorkflowValidationError):
+        quality.validate_rules([{"type": "total_matches", "column": "sales", "expected": "1e9999999"}], columns)
+
+
+def test_financial_row_comparison_reports_invalid_and_mismatched_rows():
+    table = WorkflowTable(["sales", "deposits"], [["1", "2"], ["secret", "1"], ["3", "3"]])
+    rules = quality.validate_rules([{
+        "type": "column_compare", "column": "sales", "other_column": "deposits",
+        "operator": "equal", "severity": "warn",
+    }], table.columns)
+    findings = quality.evaluate_rules(rules, table)
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "warn"
+    assert findings[0]["failed_count"] == 2 and findings[0]["sample_rows"] == [2, 3]
+    assert "secret" not in repr(findings)
+
+
+@pytest.mark.parametrize(("operator", "failed_rows"), [
+    ("at_most", [4]),
+    ("at_least", [2]),
+])
+def test_financial_row_comparison_uses_direction_and_tolerance(operator, failed_rows):
+    table = WorkflowTable(["left", "right"], [["9", "10"], ["10.1", "10"], ["11", "10"]])
+    rules = quality.validate_rules([{
+        "type": "column_compare", "column": "left", "other_column": "right",
+        "operator": operator, "tolerance": "0.1",
+    }], table.columns)
+    findings = quality.evaluate_rules(rules, table)
+    assert findings[0]["sample_rows"] == failed_rows
+
+
 def test_rules_are_validated_strictly():
     ok = quality.validate_rules([
         {"type": "not_empty", "column": "id"},

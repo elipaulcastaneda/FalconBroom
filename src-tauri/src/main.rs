@@ -327,6 +327,15 @@ fn choose_workflow_input_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+fn choose_workflow_sqlite_file() -> Result<Option<String>, String> {
+    rfd::FileDialog::new()
+        .add_filter("SQLite database", &["db", "sqlite", "sqlite3"])
+        .pick_file()
+        .map(|path| path.into_os_string().into_string().map_err(|_| "Invalid database path".to_string()))
+        .transpose()
+}
+
+#[tauri::command]
 fn secure_store_get(key: String) -> Result<Option<String>, String> {
     // use keyring crate to retrieve a stored secret
     let service = "falconbroom";
@@ -471,7 +480,7 @@ fn main() {
         .manage(BackendPort(port))
         .manage(BackendSecret(secret.clone()))
         .manage(BackendMode { base: base.clone(), remote: remote.is_some(), interaction: Arc::new(Mutex::new(false)) })
-        .invoke_handler(tauri::generate_handler![pick_file_and_profile, set_remote_services, choose_recovery_export_path, choose_workflow_folder, choose_workflow_input_file, secure_store_get, secure_store_set, secure_store_delete, notify_workflow_attention])
+        .invoke_handler(tauri::generate_handler![pick_file_and_profile, set_remote_services, choose_recovery_export_path, choose_workflow_folder, choose_workflow_input_file, choose_workflow_sqlite_file, secure_store_get, secure_store_set, secure_store_delete, notify_workflow_attention])
         .setup(move |app| {
             match spawn_backend(port, &data_dir, &secret, remote.is_some(), &account_project) {
                 Ok(c) => app.state::<BackendChild>().set(c),

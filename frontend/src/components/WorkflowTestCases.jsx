@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { BACKEND } from '../config'
+import FinancialMatchCounts from './FinancialMatchCounts'
 
 const MAX_FILE = 512 * 1024
 const MAX_TOTAL = 2 * 1024 * 1024
@@ -190,7 +191,10 @@ export default function WorkflowTestCases({ workflow, request, jsonRequest }) {
         {results[item.id].error && <p>{results[item.id].error}</p>}
         {results[item.id].sheets_match === false && <p>Worksheet names or order do not match.</p>}
         {results[item.id].quality_blocked !== undefined && <p>Quality stop: {results[item.id].quality_blocked ? 'yes' : 'no'}; expected: {results[item.id].expected_blocked ? 'yes' : 'no'}.</p>}
-        {results[item.id].quality_findings?.map((finding, index) => <p key={index}>{finding.message} ({finding.severity})</p>)}
+        {results[item.id].quality_findings?.map((finding, index) => <div key={index}>
+          <p>{finding.message} ({finding.severity})</p>
+          {finding.type === 'financial_match' && <FinancialMatchCounts counts={finding.counts} />}
+        </div>)}
         {results[item.id].checks?.map(check => <div key={check.table}>
           <p>{check.table}: {check.columns_match ? 'columns match' : 'columns differ'}; rows {check.actual_rows} actual / {check.expected_rows} expected; {check.different_cells} different cell(s).</p>
           {check.sample_cells.length > 0 && <p>First differences (row, column): {check.sample_cells.map(cell => `${cell.row}, ${cell.column}`).join('; ')}.</p>}

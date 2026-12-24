@@ -41,6 +41,9 @@ def _exit_when_parent_dies(pid: int):
 
 
 def main(argv=None):
+    if (sys.argv[1:] if argv is None else argv) == ["--workflow-csv-worker"]:
+        from fbroom.workflow_csv_worker import main as worker_main
+        return worker_main()
     parser = argparse.ArgumentParser(prog="falconbroom-backend")
     parser.add_argument("--port", type=int, default=3009)
     parser.add_argument("--host", default="127.0.0.1")
