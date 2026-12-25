@@ -29,3 +29,17 @@ test('freshness, relationship and unresolved inputs require attention', () => {
   assert.equal(result.due, 1)
   assert.equal(result.entries.filter(item => item.warnings).length, 2)
 })
+
+test('overview includes connected backlog, dead letters, outbox recovery and success totals', () => {
+  const result = workflowOperations([
+    { id: 'queued', state: 'active', next_due: '2026-02-01T00:00:00Z', last_success_at: '2026-01-01T00:00:00Z',
+      connection_backlog: { pending: 2, dead_letters: 1, outbox_pending: 1, oldest_age_seconds: 900 } },
+    { id: 'clear', state: 'active', next_due: '2026-02-01T00:00:00Z' },
+  ], Date.parse('2026-01-01T00:00:00Z'))
+  assert.equal(result.attention, 1)
+  assert.equal(result.pending, 2)
+  assert.equal(result.deadLetters, 1)
+  assert.equal(result.outboxPending, 1)
+  assert.equal(result.longestBacklogAgeSeconds, 900)
+  assert.equal(result.successful, 1)
+})

@@ -2122,7 +2122,7 @@ def test_date_quality_threshold_controls_review_and_run(desktop):
 
 def test_branch_outputs_are_reviewed_and_published_as_a_single_owned_bundle(desktop, tmp_path):
     client, headers, upload = desktop
-    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
     base = create_workflow(client, headers("a"), normalized).json()["workflow"]
     endpoint = f"/desktop/reusable-workflows/{base['id']}"
     too_many = {**base, "quality_rules": [{"type": "min_rows", "value": 0}] * 50,
@@ -3167,17 +3167,25 @@ def test_automatic_local_inputs_stop_on_schema_or_quality_and_deliver(desktop, t
     changed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert changed["state"] == "paused" and "columns changed" in changed["last_result"]["message"]
     assert not list(folder.iterdir())
-    source.write_bytes(b"name,id\nAlice,\n")
+    review = client.post(f"{endpoint}/{schedule['id']}/schema-review", headers=headers("a"))
+    assert review.status_code == 200, review.text
+    approved = client.post(f"{endpoint}/{schedule['id']}/schema-approve", headers=headers("a"), json={
+        "review_token": review.json()["review_token"],
+        "column_mapping": {"name": "name", "id": "id"},
+        "allow_extra_columns": True, "confirm": True,
+    })
+    assert approved.status_code == 200, approved.text
+    source.write_bytes(b"name,id,unexpected\nAlice,,x\n")
     assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
     blocked = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert blocked["state"] == "paused" and blocked["last_result"]["status"] == "blocked"
     assert not list(folder.iterdir())
-    source.write_bytes(b"name,id\nBob,002\n")
+    source.write_bytes(b"name,id,unexpected\nBob,002,x\n")
     assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
     completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert completed["state"] == "active" and completed["last_result"]["status"] == "completed"
     delivered = Path(completed["last_result"]["delivery_path"])
-    assert delivered.parent == folder and delivered.read_bytes() == b"name,id\nbob,002\n"
+    assert delivered.parent == folder and delivered.read_bytes() == b"name,id,unexpected\nbob,002,x\n"
 
 
 def test_automatic_large_csv_is_opt_in_and_keeps_output_bounded(desktop, tmp_path, monkeypatch):
@@ -3683,10 +3691,13 @@ def test_automatic_folder_ambiguity_and_schema_drift_pause(desktop, tmp_path):
     assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
     drift = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert drift["state"] == "paused" and "columns changed" in drift["last_result"]["message"]
-    assert drift["folder_pending"]["name"] == "sales.csv"
-    assert client.post(f"{endpoint}/{schedule['id']}/retry-input", headers=headers("a"), json={"confirm": True}).status_code == 200
-    first.write_bytes(b"name,id\nAlice,001\n")
-    os.utime(first, (old, old))
+    schema_review = client.post(f"{endpoint}/{schedule['id']}/schema-review", headers=headers("a"))
+    assert schema_review.status_code == 200 and schema_review.json()["folder_input"] == "sales.csv"
+    schema_approved = client.post(f"{endpoint}/{schedule['id']}/schema-approve", headers=headers("a"), json={
+        "review_token": schema_review.json()["review_token"],
+        "column_mapping": {"name": "unexpected", "id": "id"}, "confirm": True,
+    })
+    assert schema_approved.status_code == 200, schema_approved.text
     assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
     result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
     assert result["last_result"]["status"] == "completed", result
@@ -4208,4 +4219,293 @@ def test_remember_passphrase_rejects_unconfirmed_or_failed_storage(desktop, tmp_
     assert failed.status_code == 500 and password not in failed.text
     listed = client.get(endpoint, headers=headers("a")).json()["schedules"]
     assert listed[0]["passphrase_remembered"] is False
+
+
+def test_automatic_schema_change_requires_fresh_explicit_approval(desktop, tmp_path):
+    client, headers, upload = desktop
+    _, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    source = tmp_path / "scheduled.csv"
+    source.write_bytes(b"name,id\nAlice,001\n")
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(source)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    source.write_bytes(b"name,customer_id\nAlice,001\n")
+    _make_automatic_schedule_due(schedule)
+    paused = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert paused["state"] == "paused"
+    assert paused["last_result"]["status"] == "schema_review_required"
+    review_endpoint = f"{endpoint}/{schedule['id']}/schema-review"
+    review = client.post(review_endpoint, headers=headers("a"))
+    assert review.status_code == 200, review.text
+    data = review.json()
+    assert data["inputs"][0]["format"] == "csv"
+    assert data["inputs"][0]["columns"] == ["name", "customer_id"]
+    source.write_bytes(b"name,customer_id\nBob,002\n")
+    approve_endpoint = f"{endpoint}/{schedule['id']}/schema-approve"
+    stale = client.post(approve_endpoint, headers=headers("a"), json={
+        "review_token": data["review_token"],
+        "column_mapping": {"name": "name", "id": "customer_id"},
+        "confirm": True,
+    })
+    assert stale.status_code == 409
+    refreshed = client.post(review_endpoint, headers=headers("a")).json()
+    approved = client.post(approve_endpoint, headers=headers("a"), json={
+        "review_token": refreshed["review_token"],
+        "column_mapping": {"name": "name", "id": "customer_id"},
+        "confirm": True,
+    })
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["schedule"]["state"] == "paused"
+    assert approved.json()["schedule"]["input_columns"] == [["name", "customer_id"]]
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert completed["last_result"]["status"] == "completed", completed
+
+
+def test_automatic_folder_schema_review_retries_the_same_candidate(desktop, tmp_path):
+    client, headers, upload = desktop
+    sample, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    folder = tmp_path / "folder-input"
+    folder.mkdir()
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    saved = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"],
+        "inputs": [{"kind": "folder", "path": str(folder), "sample_path": sample,
+                    "folder_identity": main.workflow_schedule_files.folder_identity(str(folder))}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "confirm": True,
+    })
+    assert saved.status_code == 200, saved.text
+    schedule = saved.json()["schedule"]
+    candidate = folder / "sales.csv"
+    candidate.write_bytes(b"name,customer_id\nAlice,001\n")
+    old = datetime.now().timestamp() - 120
+    os.utime(candidate, (old, old))
+    _make_automatic_schedule_due(schedule)
+    paused = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert paused["last_result"]["status"] == "schema_review_required"
+    review = client.post(f"{endpoint}/{schedule['id']}/schema-review", headers=headers("a"))
+    assert review.status_code == 200, review.text
+    assert review.json()["folder_input"] == "sales.csv"
+    approved = client.post(f"{endpoint}/{schedule['id']}/schema-approve", headers=headers("a"), json={
+        "review_token": review.json()["review_token"],
+        "column_mapping": {"name": "name", "id": "customer_id"},
+        "confirm": True,
+    })
+    assert approved.status_code == 200, approved.text
+    assert client.post(f"{endpoint}/{schedule['id']}/resume", headers=headers("a")).status_code == 200
+    completed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert completed["last_result"]["status"] == "completed", completed
+    assert completed["last_result"]["input_name"] == "sales.csv"
+
+
+def test_automatic_workflow_connection_queues_verified_output_and_runs_downstream(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    base = {
+        "workflow_id": workflow["id"], "inputs": [{"kind": "vault", "path": source}],
+        "interval_days": 1, "confirm": True,
+    }
+    upstream_response = client.post(endpoint, headers=headers("a"), json={
+        **base, "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+    })
+    downstream_response = client.post(endpoint, headers=headers("a"), json={
+        **base, "first_due": (datetime.now(timezone.utc) + timedelta(days=10)).isoformat(),
+    })
+    assert upstream_response.status_code == downstream_response.status_code == 200
+    upstream = upstream_response.json()["schedule"]
+    downstream = downstream_response.json()["schedule"]
+    _make_automatic_schedule_due(upstream)
+    upstream_result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert upstream_result["last_result"]["status"] == "completed", upstream_result
+    assert client.post(f"{endpoint}/connections", headers=headers("b"), json={
+        "upstream_schedule_id": upstream["id"], "downstream_schedule_id": downstream["id"],
+        "confirm": True,
+    }).status_code == 404
+    connected = client.post(f"{endpoint}/connections", headers=headers("a"), json={
+        "upstream_schedule_id": upstream["id"], "downstream_schedule_id": downstream["id"],
+        "confirm": True,
+    })
+    assert connected.status_code == 200, connected.text
+    _make_automatic_schedule_due(connected.json()["upstream"])
+    upstream_result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert upstream_result["last_result"]["status"] == "completed", upstream_result
+    queued = client.get(endpoint, headers=headers("a")).json()["schedules"]
+    target = next(item for item in queued if item["id"] == downstream["id"])
+    assert len(target["connection_pending"]) == 1
+    assert upstream_result["connection_backlog"]["outbox_pending"] == 0
+    upstream_run_id = upstream_result["last_result"]["run_id"]
+    protected_delete = client.post(
+        f"/desktop/reusable-workflows/history/{upstream_run_id}/delete",
+        headers=headers("a"), json={"confirm": True},
+    )
+    assert protected_delete.status_code == 409
+    assert client.post(f"{endpoint}/{downstream['id']}/pause", headers=headers("a")).status_code == 200
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        upstream_path = main.HISTORY_DIR / f"{upstream_result['last_result']['run_id']}.json"
+        upstream_run = main._read_record(upstream_path)
+        upstream_run["connection_outbox"][0]["status"] = "pending"
+        main._write_record(upstream_path, upstream_run)
+        upstream_record = main._read_record(main.RECIPES_DIR / f"{upstream['id']}.json")
+        upstream_record["connection_outbox_runs"] = {
+            upstream_run["id"]: [dict(upstream_run["connection_outbox"][0])],
+        }
+        upstream_record["connection_outbox_pending"] = 1
+        main._write_record(main.RECIPES_DIR / f"{upstream['id']}.json", upstream_record)
+    assert client.post(f"{endpoint}/tick", headers=headers("a")).status_code == 200
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        stored = main._read_record(main.RECIPES_DIR / f"{downstream['id']}.json")
+        upstream_run = main._read_record(upstream_path)
+        assert len(stored["connection_queue"]) == 1
+        assert upstream_run["connection_outbox"][0]["status"] == "queued"
+    queue_id = target["connection_pending"][0]["id"]
+    skipped = client.post(
+        f"{endpoint}/{downstream['id']}/connections/queue/{queue_id}/skip",
+        headers=headers("a"), json={"confirm": True},
+    )
+    assert skipped.status_code == 200, skipped.text
+    assert skipped.json()["schedule"]["connection_pending"] == []
+    assert len(skipped.json()["schedule"]["connection_dead_letters"]) == 1
+    dead_id = skipped.json()["schedule"]["connection_dead_letters"][0]["id"]
+    replayed = client.post(
+        f"{endpoint}/{downstream['id']}/connections/dead-letters/{dead_id}/retry",
+        headers=headers("a"), json={"confirm": True},
+    )
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["schedule"]["connection_pending"][0]["id"] == queue_id
+    assert replayed.json()["schedule"]["state"] == "active"
+    downstream_result = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert downstream_result["last_result"]["status"] == "completed", downstream_result
+    assert downstream_result["connection_pending"] == []
+    downstream_run_id = downstream_result["last_result"]["run_id"]
+    downstream_history = next(run for run in client.get(
+        "/desktop/reusable-workflows/history", headers=headers("a"),
+    ).json()["history"] if run["id"] == downstream_run_id)
+    assert downstream_history["connection"]["upstream_schedule_id"] == upstream["id"]
+    assert downstream_history["connection"]["upstream_run_id"] == upstream_run_id
+    assert downstream_history["connection_gate"]["status"] == "passed"
+    with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
+        upstream_record = main._read_record(main.RECIPES_DIR / f"{upstream['id']}.json")
+        stored = main._read_record(main.RECIPES_DIR / f"{downstream['id']}.json")
+        upstream_run = main._read_record(main.HISTORY_DIR / f"{upstream_run_id}.json")
+        connection = upstream_record["connections"][0]
+        stored["connection_receipts"].pop(f"{connection['id']}:{upstream_run_id}")
+        queue_item = {
+            "id": uuid4().hex, "connection_id": connection["id"],
+            "upstream_schedule_id": upstream["id"], "upstream_run_id": upstream_run_id,
+            "output_name": None, "sha256": upstream_run["output_sha256"],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        stored["connection_queue"].append(queue_item)
+        stored["connection_inflight"] = {
+            "queue_id": queue_item["id"], "upstream_run_id": upstream_run_id,
+            "downstream_run_id": downstream_run_id,
+        }
+        stored["state"] = "running"
+        main._write_record(main.RECIPES_DIR / f"{downstream['id']}.json", stored)
+    recovered = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert recovered["last_result"]["status"] == "connection_recovered"
+    assert recovered["connection_pending"] == []
+    assert recovered["last_result"]["run_id"] == downstream_run_id
+    assert len(client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]) == 3
+
+
+def test_automatic_connection_waits_for_change_report_success(desktop, tmp_path):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\nBob,002\n")
+    workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    local = tmp_path / "upstream.csv"
+    local.write_bytes(b"name,id\nAlice,001\nBob,002\n")
+    upstream_response = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "local", "path": str(local)}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+        "interval_days": 1, "incremental_key": "id", "confirm": True,
+    })
+    downstream_response = client.post(endpoint, headers=headers("a"), json={
+        "workflow_id": workflow["id"], "inputs": [{"kind": "vault", "path": source}],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=10)).isoformat(),
+        "interval_days": 1, "confirm": True,
+    })
+    assert upstream_response.status_code == downstream_response.status_code == 200
+    upstream = upstream_response.json()["schedule"]
+    downstream = downstream_response.json()["schedule"]
+    _make_automatic_schedule_due(upstream)
+    baseline = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert baseline["last_result"]["status"] == "completed", baseline
+    connected = client.post(f"{endpoint}/connections", headers=headers("a"), json={
+        "upstream_schedule_id": upstream["id"], "downstream_schedule_id": downstream["id"],
+        "confirm": True,
+    })
+    assert connected.status_code == 200, connected.text
+    local.write_bytes(b"name,id\nAlice,001\nBob,001\n")
+    _make_automatic_schedule_due(connected.json()["upstream"])
+    failed = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert failed["last_result"]["status"] == "change_report_failed"
+    schedules = client.get(endpoint, headers=headers("a")).json()["schedules"]
+    target = next(item for item in schedules if item["id"] == downstream["id"])
+    assert target["connection_pending"] == []
+    runs = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
+    failed_run = next(run for run in runs if run["id"] == failed["last_result"]["run_id"])
+    assert failed_run["connection_gate"]["status"] == "failed"
+    assert failed_run["connection_gate"]["failed_check"] == "configured_change_report"
+
+
+def test_automatic_workflow_connection_selects_branch_and_rejects_cycles(desktop):
+    client, headers, upload = desktop
+    source, normalized = upload("a", "initial.csv", b"name,id\nAlice,001\n")
+    base_workflow = create_workflow(client, headers("a"), normalized).json()["workflow"]
+    branch_response = client.post(
+        f"/desktop/reusable-workflows/{base_workflow['id']}/save-branch-version",
+        headers=headers("a"),
+        json={"graph": {"nodes": [], "outputs": [{"name": "cleaned", "node": "main", "rules": []}]}},
+    )
+    assert branch_response.status_code == 200, branch_response.text
+    branch_workflow = branch_response.json()["workflow"]
+    assert client.post(f"/desktop/reusable-workflows/{branch_workflow['id']}/approve",
+                       headers=headers("a"), json={"confirm": True}).status_code == 200
+    endpoint = "/desktop/reusable-workflows/automatic-schedules"
+    base = {
+        "inputs": [{"kind": "vault", "path": source}],
+        "interval_days": 1, "confirm": True,
+    }
+    upstream_response = client.post(endpoint, headers=headers("a"), json={
+        **base, "workflow_id": branch_workflow["id"],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+    })
+    downstream_response = client.post(endpoint, headers=headers("a"), json={
+        **base, "workflow_id": base_workflow["id"],
+        "first_due": (datetime.now(timezone.utc) + timedelta(days=10)).isoformat(),
+    })
+    assert upstream_response.status_code == downstream_response.status_code == 200
+    upstream = upstream_response.json()["schedule"]
+    downstream = downstream_response.json()["schedule"]
+    _make_automatic_schedule_due(upstream)
+    successful = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert successful["last_result"]["status"] == "completed", successful
+    assert successful["connection_outputs"] == ["cleaned"]
+    connected = client.post(f"{endpoint}/connections", headers=headers("a"), json={
+        "upstream_schedule_id": upstream["id"], "downstream_schedule_id": downstream["id"],
+        "output_name": "cleaned", "confirm": True,
+    })
+    assert connected.status_code == 200, connected.text
+    _make_automatic_schedule_due(connected.json()["upstream"])
+    upstream_run = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert upstream_run["last_result"]["status"] == "completed"
+    downstream_run = client.post(f"{endpoint}/tick", headers=headers("a")).json()["schedule"]
+    assert downstream_run["last_result"]["status"] == "completed", downstream_run
+    cycle = client.post(f"{endpoint}/connections", headers=headers("a"), json={
+        "upstream_schedule_id": downstream["id"], "downstream_schedule_id": upstream["id"],
+        "confirm": True,
+    })
+    assert cycle.status_code == 409 and "cycle" in cycle.json()["detail"]
 

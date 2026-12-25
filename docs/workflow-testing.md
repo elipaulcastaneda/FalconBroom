@@ -279,6 +279,54 @@ relationship warning; this does not block the run or delivery. Counts cover
 join stages, so a row may be counted in more than one stage. Warnings are
 shown in the app while it is open and signed in.
 
+To test schema approval, create an exact-file schedule and change its header
+while keeping the source file stable. The next due check should pause with
+`schema_review_required`. Click **Review changed input schema**, inspect old
+and new columns/formats, select a mapping for every required main column, and
+explicitly approve additional columns if needed. Change the file after review
+to verify the old review token is rejected; review again, approve, then resume.
+Confirm the unchanged workflow version runs with the approved mapping. For a
+folder schedule, test with a changed candidate and verify it is retried first
+after approval without being marked processed. A change to a saved join key
+must remain blocked until a compatible workflow version is approved.
+
+To test connections, first create two active schedules using CSV-compatible
+approved versions. Run the upstream schedule successfully, then use **Connect
+automatic workflows** to select it and the downstream schedule. For a branch
+workflow, select one named output. Trigger another upstream run and verify a
+single item appears in the downstream backlog; run a tick and check that the
+downstream history names a completed run and the queue clears. Confirm another
+tick does not duplicate that upstream run, and verify another account cannot
+connect either schedule. Attempt a cycle and confirm it is rejected. Test an
+output with missing required downstream columns and confirm the downstream
+schedule pauses for schema review. Disconnect only after the backlog is empty.
+Interrupted downstream runs require inspecting history and any output before
+retrying or moving the item to the dead-letter archive; a verified completed
+run is acknowledged instead of rerun.
+
+The connection success gate requires workflow completion, passing blocking
+quality rules and success of any configured change report; optional local
+delivery is not part of that gate. With an incremental key, run the upstream
+once to establish its baseline, connect it, then change the source so the
+output has duplicate or blank keys. The next run should show
+`change_report_failed`, retain the run in history with a failed gate, and add
+no downstream queue item.
+
+To exercise dispatch recovery, pause the downstream schedule after connecting
+it, trigger an upstream run, then restart or close and reopen the desktop app
+before the next schedule check. The outbox should dispatch exactly one queued
+item, even if the queue write happened before the interruption. The overview
+should report pending counts, oldest backlog age, dead letters, outbox items
+awaiting dispatch, last successful time and duration. In the downstream
+schedule, use **Skip to dead-letter archive** on a pending item, then verify
+that it leaves the active queue and appears in the archive. **Replay** should
+put it at the head of the queue and permit processing; **Delete archived item**
+requires a separate confirmation. Run history should show upstream schedule,
+run, selected output and digest lineage for the downstream run. A downstream
+run that completed but failed its configured change report must not be
+acknowledged as success; inspect it and explicitly skip or resolve it rather
+than blindly rerunning.
+
 To try freshness alerts, choose a local input, set a threshold in hours and
 save the schedule. Make the file older than that threshold and keep the app
 open and signed in. The schedule shows a warning at an idle check; update the

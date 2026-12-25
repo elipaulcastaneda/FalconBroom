@@ -1,6 +1,6 @@
 # FalconBroom Privacy Notice (Draft)
 
-Last updated: December 23, 2026
+Last updated: December 24, 2026
 
 This draft is provided for review and has not been finalized.
 
@@ -40,7 +40,8 @@ process:
 - Files you upload, including their contents and filenames, plus file metadata
   and profiling or inspection results. The contents depend on what you choose.
 - Your cleaning instructions, recipes, workflow settings, processing history,
-  and generated outputs.
+  generated outputs, and, if you use connected workflows, queue and lineage
+  records linking schedules, runs and selected outputs.
 - Local app preferences and session information. The desktop app uses the
   operating system's credential store for sign-in information when available;
   if unavailable, the current session may be kept only in memory. Credentials
@@ -123,6 +124,45 @@ local SQLite database in a read-only transaction. SQLite may use or create a
 shared-memory file beside a live database. These checks occur only while the
 app is open and signed in; they are not an always-running background service.
 
+When a scheduled input's format or columns change, the schedule pauses for
+your review. The review examines column names and formats and uses fingerprints
+of the input contents to check that the reviewed inputs have not changed.
+If you approve, the selected mappings, formats, columns, any permission for
+additional columns, and approval time are saved with the encrypted schedule.
+The review expires after ten minutes; changing the input requires a new review.
+Approving a schema can allow additional columns to flow into future outputs.
+
+You can explicitly connect automatic workflows within the same account.
+When an upstream run completes and passes blocking quality checks and any
+configured change report, the app prepares its selected CSV output for queuing
+as the next workflow's main input. Dispatch can be delayed or fail and is
+retried during later schedule checks. A successful local-folder delivery is
+not required for that handoff. The handoff is local to the account-scoped
+desktop workspace. Other software, synced folders or explicitly chosen deliveries may
+still make copies elsewhere. Processing a connected input creates an encrypted
+snapshot of the selected output in the workspace.
+
+Connection settings, pending outbox and queue entries, completion receipts,
+and items you move to the dead-letter archive are stored in encrypted schedule
+records. These records can include schedule, connection and run identifiers,
+output names and hashes, timestamps, attempt counts, status and error messages;
+error messages may include details of a failing operation. Downstream run
+history records the upstream schedule and run, connection, selected output and
+output hash. The operations overview displays schedule status, queue and
+archive counts, backlog age, errors, and recent run timing and lineage. These
+details may reveal information about your work even when they do not contain
+the original rows. Hashes are not anonymization.
+
+Failed connected inputs remain queued for review. After reviewing the history,
+you can explicitly move an item to the dead-letter archive, replay it, or
+delete its archive entry. Deleting an archive entry does not delete associated
+snapshots, run history, outputs, deliveries or backups. Pending connections and
+referenced lineage can prevent a schedule from being disconnected or removed,
+or a referenced run from being deleted, until the relevant records are resolved.
+The schedule retention review does not currently list the separate connected
+input snapshots for individual cleanup. Clearing the local workspace remains
+subject to the exclusions described below.
+
 An optional reconciliation ledger records the selected key column, output
 column names, input identifiers and hashes of keys and rows in the encrypted
 account workspace. You preview and confirm changes; it is not automatically
@@ -138,6 +178,16 @@ identifiers, and hashes of output keys and rows. Counts are recorded in run
 history; full outputs are still produced. This baseline advances automatically
 after a successful report, unlike the manually confirmed reconciliation ledger.
 Removing the schedule removes its baseline but not its run history or outputs.
+Hashes of keys and rows are not anonymization and may reveal information when
+values can be guessed.
+
+Optional quality rules can compare numeric columns or expected totals, and
+financial matching can compare selected join keys and amounts across inputs.
+Configured columns, tolerances and any entered expected total are saved in the
+workflow definition. Findings can include rule details, counts and sample row
+numbers in the encrypted run history; the financial checks report findings
+without recording the compared cell values. Review findings and outputs before
+relying on them.
 
 Optional freshness checks use local file modification times or the newest
 supported file in an authorized folder; they do not prove completeness.

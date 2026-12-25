@@ -147,6 +147,89 @@ function ReconciliationReview({ schedule, request, jsonRequest, onSchedulesChang
   </details>
 }
 
+function SchemaApproval({ schedule, request, jsonRequest, onSchedulesChanged }) {
+  const [review, setReview] = useState(null)
+  const [columnMapping, setColumnMapping] = useState({})
+  const [allowExtra, setAllowExtra] = useState(false)
+  const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const endpoint = `${BACKEND}/desktop/reusable-workflows/automatic-schedules/${encodeURIComponent(schedule.id)}`
+
+  async function loadReview() {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await jsonRequest(request, `${endpoint}/schema-review`, { method: 'POST' })
+      setReview(result)
+      setColumnMapping(Object.fromEntries(result.inputs[0].expected_columns.map(key => [
+        key, schedule.column_mapping?.[key] && result.inputs[0].columns.includes(schedule.column_mapping[key])
+          ? schedule.column_mapping[key] : '',
+      ])))
+      setAllowExtra(false)
+      setConfirm(false)
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function approve() {
+    setBusy(true)
+    setError('')
+    try {
+      await jsonRequest(request, `${endpoint}/schema-approve`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ review_token: review.review_token, column_mapping: columnMapping, allow_extra_columns: allowExtra, confirm }),
+      })
+      setReview(null)
+      onSchedulesChanged()
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section aria-label="Schema approval">
+    <p role="alert">Input schema or file format changed. Approval is required before this schedule can run again.</p>
+    {!review ? <button disabled={busy} onClick={loadReview}>Review changed input schema</button> : <div>
+      {review.inputs.map((input, index) => {
+        const previousColumns = schedule.input_columns?.[index] || []
+        const previousFormat = schedule.input_formats?.[index] || 'not recorded'
+        return <fieldset key={index}>
+          <legend>Input {index + 1}{review.folder_input ? ` — ${review.folder_input}` : review.connected_run_id ? ` — connected run ${review.connected_run_id}` : ''}</legend>
+          <div>Format: {previousFormat} → {input.format}</div>
+          <div>Removed columns: {previousColumns.filter(column => !input.columns.includes(column)).join(', ') || 'none'}</div>
+          <div>Added columns: {input.columns.filter(column => !previousColumns.includes(column)).join(', ') || 'none'}</div>
+          <div>Current columns: {input.columns.join(', ') || 'none'}</div>
+          {index === 0 && input.expected_columns.map(name => <label key={name}>
+            Workflow column “{name}”
+            <select value={columnMapping[name] || ''} disabled={busy} onChange={event => {
+              setColumnMapping(current => ({ ...current, [name]: event.target.value }))
+              setConfirm(false)
+            }}>
+              <option value="">Choose input column</option>
+              {input.columns.map(column => <option key={column} value={column}>
+                {column}{input.suggestions[name]?.suggested === column ? ` (suggested: ${input.suggestions[name].confidence})` : ''}
+              </option>)}
+            </select>
+          </label>)}
+          {index > 0 && <p>Saved join keys must still exist. Incompatible joins cannot be remapped here; update and approve a new workflow version.</p>}
+        </fieldset>
+      })}
+      <label><input type="checkbox" checked={allowExtra} disabled={busy} onChange={event => { setAllowExtra(event.target.checked); setConfirm(false) }} />
+        Approve additional columns to flow into the output</label>
+      <label><input type="checkbox" checked={confirm} disabled={busy} onChange={event => setConfirm(event.target.checked)} />
+        I reviewed these formats, columns and mappings and approve them for future runs</label>
+      <button disabled={busy || !confirm} onClick={approve}>Approve schema</button>
+      <button disabled={busy} onClick={() => setReview(null)}>Cancel review</button>
+    </div>}
+    {error && <p role="alert">{error}</p>}
+  </section>
+}
+
 export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases }) {
   const [schedules, setSchedules] = useState([])
   const [inputs, setInputs] = useState([])
@@ -175,6 +258,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const [freshnessHours, setFreshnessHours] = useState('')
   const [incrementalKey, setIncrementalKey] = useState('')
   const [overviewFilter, setOverviewFilter] = useState('all')
+  const [connectionUpstream, setConnectionUpstream] = useState('')
+  const [connectionDownstream, setConnectionDownstream] = useState('')
+  const [connectionOutput, setConnectionOutput] = useState('')
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -331,16 +417,78 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     if (action === 'skip' && !window.confirm('Skip the due occurrence? The schedule will remain paused until you resume it.')) return
     if (action === 'mark-processed' && !window.confirm('Mark this input set as processed without running it again? Check history and delivery first; an unfinished run will not be retried.')) return
     if (action === 'retry-input' && !window.confirm('Retry this input set? If the interrupted run completed, this can produce duplicate outputs or deliveries. Check history first.')) return
+    if (action === 'retry-connection' && !window.confirm('Review the connected run in history first. If it completed, the app will record it instead of running it again; otherwise the queued input will be retried. Continue?')) return
     if (action === 'enable-notifications' && !window.confirm('Allow generic Windows notifications for this schedule? Windows may retain notifications after sign-out. They will not contain workflow names, filenames or row data.')) return
     setBusy(true)
     setError('')
     setMessage('')
     try {
       await jsonRequest(request, `${endpoint}/${encodeURIComponent(schedule.id)}/${action}`, {
-        method: 'POST', ...(['mark-processed', 'retry-input', 'enable-notifications'].includes(action)
+        method: 'POST', ...(['mark-processed', 'retry-input', 'retry-connection', 'enable-notifications'].includes(action)
           ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }) } : {}),
       })
       if (action === 'remove') setSchedulePassphrase(schedule.id, '')
+      onSchedulesChanged()
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function connectionQueueAction(schedule, route, confirmation) {
+    if (!window.confirm(confirmation)) return
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await jsonRequest(request, `${endpoint}/${encodeURIComponent(schedule.id)}/connections/${route}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      })
+      onSchedulesChanged()
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function connectSchedules() {
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await jsonRequest(request, `${endpoint}/connections`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          upstream_schedule_id: connectionUpstream,
+          downstream_schedule_id: connectionDownstream,
+          output_name: connectionOutput || null,
+          confirm: true,
+        }),
+      })
+      setConnectionUpstream('')
+      setConnectionDownstream('')
+      setConnectionOutput('')
+      setMessage('Workflow connection saved. Successful upstream runs will enter the downstream queue automatically.')
+      onSchedulesChanged()
+    } catch (err) {
+      setError(err.message || String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function disconnectSchedule(upstream, connection) {
+    if (!window.confirm('Disconnect these workflows? Already queued downstream runs must be processed first.')) return
+    setBusy(true)
+    setError('')
+    try {
+      await jsonRequest(request, `${endpoint}/${encodeURIComponent(upstream.id)}/connections/${encodeURIComponent(connection.id)}/remove`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: true }),
+      })
       onSchedulesChanged()
     } catch (err) {
       setError(err.message || String(err))
@@ -417,24 +565,70 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     <h2>Automatic workflow schedules</h2>
     <p>Optional: an approved version runs only while this desktop app is open, you are signed in and online account verification succeeds. Missed times run once when available. A run already started may finish after sign-out. The saved version and selected column mappings do not change automatically.</p>
     <p>Exact files are read at their selected paths. Folder inputs are scanned only at scheduled checks; originals are never changed. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.</p>
+    <p>Connected runs are queued only after workflow completion, blocking quality checks and any configured change report pass. Optional delivery to a folder is not a connection success gate. Failed queued inputs remain reviewable; skipping archives them, and replay requires an explicit action.</p>
     {schedules.length > 0 && <div>
       <h3>Operations overview</h3>
-      <p>{overview.due} due · {overview.upcoming} due within 7 days · {overview.paused} paused · {overview.attention} need attention or have warnings</p>
-      <p>Due dates show scheduled checks, not a count of waiting files. Warnings reflect the latest checks, not a guarantee of completeness.</p>
+      <p>{overview.due} due · {overview.upcoming} due within 7 days · {overview.paused} paused · {overview.attention} need attention · {overview.pending} queued · {overview.deadLetters} archived · {overview.outboxPending} awaiting dispatch</p>
+      <p>Longest connected backlog age: {overview.longestBacklogAgeSeconds ? `${Math.floor(overview.longestBacklogAgeSeconds / 3600)}h ${Math.floor((overview.longestBacklogAgeSeconds % 3600) / 60)}m` : 'none'} · {overview.successful} schedule(s) with a successful run. Due dates show scheduled checks, not a count of waiting files; warnings do not guarantee completeness.</p>
       <label>Show <select value={overviewFilter} onChange={event => setOverviewFilter(event.target.value)}>
         <option value="all">All schedules</option><option value="attention">Attention and warnings</option>
         <option value="due">Due now</option><option value="upcoming">Due within 7 days</option>
       </select></label>
       {visibleSchedules.length
-        ? <ul>{visibleSchedules.map(({ schedule: item, overdue }) => <li key={item.id}>
+        ? <ul>{visibleSchedules.map(({ schedule: item, overdue, pending, deadLetters, outboxPending, oldestBacklogAgeSeconds }) => <li key={item.id}>
           <a href={`#automatic-schedule-${item.id}`}>{item.workflow_name} · version {item.workflow_version}</a>
           {' — '}{item.state}; {item.state === 'active' ? (overdue ? 'due since' : 'next check') : 'scheduled time'} {new Date(item.next_due).toLocaleString()}
+          {pending ? `; ${pending} queued${oldestBacklogAgeSeconds != null ? `, oldest ${Math.floor(oldestBacklogAgeSeconds / 3600)}h ${Math.floor((oldestBacklogAgeSeconds % 3600) / 60)}m` : ''}` : ''}
+          {deadLetters ? `; ${deadLetters} archived for review` : ''}{outboxPending ? `; ${outboxPending} outbox item(s) awaiting dispatch` : ''}
           {item.folder_pending ? '; input needs review' : ''}{item.freshness_alert ? '; freshness warning' : ''}{item.last_relationship_warning ? '; relationship warning' : ''}
           {item.last_result?.quality_warnings ? `; ${item.last_result.quality_warnings} quality warning(s)` : ''}
           {item.last_result ? `; last: ${item.last_result.status} at ${new Date(item.last_result.at).toLocaleString()}` : ''}
+          {item.last_success_at ? `; last success ${new Date(item.last_success_at).toLocaleString()}${item.last_duration_seconds != null ? ` (${item.last_duration_seconds}s)` : ''}` : ''}
           {item.last_result?.message ? ` — ${item.last_result.message}` : ''}
         </li>)}</ul> : <p>No schedules match this view.</p>}
     </div>}
+    {schedules.length > 1 && <fieldset>
+      <legend>Connect automatic workflows</legend>
+      <p>After workflow and configured change-report gates pass, a verified CSV output is queued for the downstream schedule's main input. The encrypted outbox retries dispatch after restart. Each connection is account-scoped, cycle-checked and runs automatically while the app is available. Folder, SQLite and large-file downstream schedules are not supported. The upstream schedule must have a successful run before connecting.</p>
+      <label>Upstream schedule
+        <select value={connectionUpstream} disabled={busy} onChange={event => {
+          setConnectionUpstream(event.target.value)
+          setConnectionOutput('')
+        }}>
+          <option value="">Choose schedule</option>{schedules.filter(item => item.state === 'active' && item.id !== connectionDownstream).map(item =>
+            <option key={item.id} value={item.id}>{item.workflow_name} · {item.id}</option>)}
+        </select>
+      </label>
+      {schedules.find(item => item.id === connectionUpstream)?.connection_outputs?.length > 0
+        ? <label>Named output
+          <select value={connectionOutput} disabled={busy || !connectionUpstream} onChange={event => setConnectionOutput(event.target.value)}>
+            <option value="">Choose named output</option>
+            {(schedules.find(item => item.id === connectionUpstream)?.connection_outputs || []).map(name =>
+              <option key={name} value={name}>{name}</option>)}
+          </select>
+        </label>
+        : <p>Output: single CSV</p>}
+      <label>Downstream schedule
+        <select value={connectionDownstream} disabled={busy} onChange={event => setConnectionDownstream(event.target.value)}>
+          <option value="">Choose schedule</option>{schedules.filter(item =>
+            item.state === 'active' && item.id !== connectionUpstream && !item.connection_from
+            && !item.inputs.some(input => ['folder', 'sqlite'].includes(input.kind))
+            && !item.large_csv_inputs).map(item =>
+            <option key={item.id} value={item.id}>{item.workflow_name} · {item.id}</option>)}
+        </select>
+      </label>
+      <button disabled={busy || !connectionUpstream || !connectionDownstream
+        || (schedules.find(item => item.id === connectionUpstream)?.connection_outputs?.length > 0 && !connectionOutput)}
+        onClick={connectSchedules}>Connect workflows</button>
+      {schedules.filter(item => item.connections?.length || item.connection_from).map(item => <div key={item.id}>
+        {item.connections?.map(connection => <p key={connection.id}>
+          {item.workflow_name} → {schedules.find(target => target.id === connection.downstream_schedule_id)?.workflow_name || connection.downstream_schedule_id}
+          {connection.output_name ? ` · output ${connection.output_name}` : ' · single output'}
+          <button disabled={busy} onClick={() => disconnectSchedule(item, connection)}>Disconnect</button>
+        </p>)}
+        {item.connection_from && <p>Receives {item.connection_from.output_name || 'single output'} from {schedules.find(source => source.id === item.connection_from.upstream_schedule_id)?.workflow_name || item.connection_from.upstream_schedule_id}.</p>}
+      </div>)}
+    </fieldset>}
     <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain. Optional Windows notifications use a generic message that Windows may retain after sign-out.</p>
     {workflow?.status === 'approved' ? <div>
       <p>Configure {workflow.name}, version {workflow.version}. Column mappings use the choices above; other columns must match by name.</p>
@@ -576,6 +770,36 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.last_skipped && <div>Last skipped: {new Date(schedule.last_skipped).toLocaleString()}</div>}
         {schedule.inputs.map((input, index) => <div key={index}>Input {index + 1}: {input.kind === 'local' ? 'local file' : input.kind === 'folder' ? 'local folder' : input.kind === 'sqlite' ? 'SQLite database' : 'vault input'} {input.path}{input.sheet_name ? `, sheet ${input.sheet_name}` : ''}{input.table_name ? `, table ${input.table_name}` : ''}</div>)}
         {schedule.folder_pending && <div role="alert">Input requiring review: {schedule.folder_pending.name}{schedule.folder_pending.run_id ? `; run ID ${schedule.folder_pending.run_id}` : '; no run ID was recorded'}. Check run history and any delivery before choosing how to reconcile.</div>}
+        {schedule.connection_backlog?.outbox_pending > 0 && <div role="alert">Upstream connection outbox: {schedule.connection_backlog.outbox_pending} item(s) still need dispatch; the scheduler will retry.
+          {schedule.connection_outbox_errors?.map(item => <div key={item.connection_id}>{item.downstream_schedule_id}: {item.message}</div>)}
+        </div>}
+        {schedule.connection_pending?.length > 0 && <div role="status">Connected backlog: {schedule.connection_pending.length} run(s) waiting.
+          <ul>{schedule.connection_pending.map(item => <li key={item.id}>
+            {item.upstream_schedule_id} / {item.upstream_run_id}{item.output_name ? ` (${item.output_name})` : ''} · {item.attempts || 0} attempt(s)
+            {item.last_error ? ` · ${item.last_error}` : ''}
+            <button disabled={busy || schedule.state === 'running'} onClick={() => connectionQueueAction(
+              schedule, `queue/${encodeURIComponent(item.id)}/skip`,
+              `Move connected input ${item.upstream_run_id} to the dead-letter archive? Review its run history and any output first; an interrupted run may have partial artifacts.`,
+            )}>Skip to dead-letter archive</button>
+          </li>)}</ul>
+        </div>}
+        {schedule.connection_dead_letters?.length > 0 && <div role="alert"><strong>Dead-letter archive ({schedule.connection_dead_letters.length})</strong>
+          <ul>{schedule.connection_dead_letters.map(item => <li key={item.id}>
+            {item.upstream_schedule_id} / {item.upstream_run_id}{item.output_name ? ` (${item.output_name})` : ''} · {item.attempts || 0} attempt(s)
+            {item.last_error ? ` · ${item.last_error}` : ''}
+            <button disabled={busy || schedule.state === 'running'} onClick={() => connectionQueueAction(
+              schedule, `dead-letters/${encodeURIComponent(item.id)}/retry`,
+              `Replay connected input ${item.upstream_run_id} at the head of the queue? It will be processed again.`,
+            )}>Replay</button>
+            <button disabled={busy} onClick={() => connectionQueueAction(
+              schedule, `dead-letters/${encodeURIComponent(item.id)}/delete`,
+              `Permanently remove ${item.upstream_run_id} from the dead-letter archive?`,
+            )}>Delete archived item</button>
+          </li>)}</ul>
+        </div>}
+        {schedule.connection_inflight && <div role="alert">Connected run {schedule.connection_inflight.downstream_run_id || 'before run creation'} needs review before retrying.</div>}
+        {schedule.last_connection && <div>Latest lineage: upstream schedule {schedule.last_connection.upstream_schedule_id}, run {schedule.last_connection.upstream_run_id}, output {schedule.last_connection.output_name || 'single output'}.</div>}
+        {schedule.last_result?.status === 'schema_review_required' && <SchemaApproval schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} />}
         {schedule.freshness_hours && <div>Freshness threshold: {schedule.freshness_hours} hours (local inputs only).</div>}
         {schedule.large_csv_inputs && <div>Large CSV/TSV mode: input up to 100 MiB; output up to 20 MiB.</div>}
         {schedule.incremental_key && <div>Change report key: {schedule.incremental_key}</div>}
@@ -617,7 +841,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             onSchedulesChanged()
           }}>Forget session passphrase</button>}
         </div>}
-        {schedule.last_result && <div role={['failed', 'blocked', 'interrupted', 'delivery_failed', 'change_report_failed', 'passphrase_required', 'folder_reauthorization_required', 'relationship_warning'].includes(schedule.last_result.status) ? 'alert' : 'status'}>
+        {schedule.last_result && <div role={['failed', 'blocked', 'interrupted', 'delivery_failed', 'change_report_failed', 'passphrase_required', 'folder_reauthorization_required', 'relationship_warning', 'schema_review_required', 'connection_queue_full'].includes(schedule.last_result.status) ? 'alert' : 'status'}>
           Last result: {schedule.last_result.status}{schedule.last_result.message ? ` — ${schedule.last_result.message}` : ''}{schedule.last_result.input_name ? `; input ${schedule.last_result.input_name}` : ''}{schedule.last_result.run_id ? ` (${schedule.last_result.run_id})` : ''}{schedule.last_result.delivery_path ? `; saved to ${schedule.last_result.delivery_path}` : ''}
         </div>}
         {schedule.last_result?.quality_warnings > 0 && <div role="alert">{schedule.last_result.quality_warnings} quality warning(s); inspect the run history for details.</div>}
@@ -634,9 +858,10 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           {schedule.incremental_key && <span>Review history, then retry to keep the change-report baseline consistent.</span>}
           <button disabled={busy} onClick={() => change(schedule, 'retry-input')}>Retry input after review</button>
         </>}
+        {schedule.state === 'paused' && schedule.connection_inflight && schedule.last_result?.status === 'failed' && <button disabled={busy} onClick={() => change(schedule, 'retry-connection')}>Review history and retry connected input</button>}
         {schedule.state === 'paused' && schedule.output_folder && <button disabled={busy} onClick={() => reauthorizeFolder(schedule)}>Choose and authorize delivery folder</button>}
         {schedule.state === 'paused' && <button disabled={busy} onClick={() => change(schedule, 'skip')}>Skip due occurrence</button>}
-        <button disabled={busy || schedule.state === 'running'} onClick={() => change(schedule, 'remove')}>Remove automatic schedule</button>
+        <button disabled={busy || schedule.state === 'running' || schedule.connection_dead_letters?.length > 0} onClick={() => change(schedule, 'remove')}>Remove automatic schedule</button>
       </div>
     </div>)}
   </section>

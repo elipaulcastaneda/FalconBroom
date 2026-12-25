@@ -2728,6 +2728,20 @@ class AutomaticSchedulePassphraseSpec(BaseModel):
     confirm: bool = False
 
 
+class AutomaticScheduleSchemaReviewSpec(BaseModel):
+    review_token: Optional[str] = None
+    column_mapping: dict[str, str] = Field(default_factory=dict)
+    allow_extra_columns: bool = False
+    confirm: bool = False
+
+
+class AutomaticWorkflowConnectionSpec(BaseModel):
+    upstream_schedule_id: str
+    downstream_schedule_id: str
+    output_name: Optional[str] = None
+    confirm: bool = False
+
+
 class AutomaticScheduleFolderSpec(BaseModel):
     output_folder: str
     output_folder_identity: Optional[dict[str, str]] = None
@@ -4244,12 +4258,38 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
         raise HTTPException(status_code=403, detail="The workflow version is not approved")
     schedule_id = review.get("automatic_schedule_id")
     allow_large_csv = False
+    connection_lineage = None
     if schedule_id is not None:
         if not isinstance(schedule_id, str):
             raise HTTPException(status_code=400, detail="Invalid automatic schedule")
         _, schedule = _automatic_schedule_record(schedule_id, user)
         if schedule.get("state") != "running" or schedule.get("workflow_id") != workflow_id:
             raise HTTPException(status_code=409, detail="The automatic schedule is not running")
+        connection_claim = review.get("automatic_connection")
+        inflight = schedule.get("connection_inflight")
+        if connection_claim is not None:
+            queue_item = next((item for item in schedule.get("connection_queue", [])
+                               if inflight and item.get("id") == inflight.get("queue_id")), None)
+            if (not isinstance(connection_claim, dict) or queue_item is None
+                    or connection_claim.get("queue_id") != queue_item["id"]
+                    or connection_claim.get("connection_id") != queue_item["connection_id"]
+                    or connection_claim.get("upstream_schedule_id") != queue_item["upstream_schedule_id"]
+                    or connection_claim.get("upstream_run_id") != queue_item["upstream_run_id"]
+                    or connection_claim.get("output_name") != queue_item.get("output_name")
+                    or connection_claim.get("sha256") != queue_item.get("sha256")
+                    or inflight.get("downstream_run_id") != run_id):
+                raise HTTPException(status_code=409, detail="Connected-run lineage no longer matches the queued input")
+            connection_lineage = {
+                "connection_id": queue_item["connection_id"], "queue_id": queue_item["id"],
+                "upstream_schedule_id": queue_item["upstream_schedule_id"],
+                "upstream_run_id": queue_item["upstream_run_id"],
+                "output_name": queue_item.get("output_name"),
+                "output_sha256": queue_item["sha256"],
+            }
+        elif inflight:
+            raise HTTPException(status_code=409, detail="This schedule is waiting for a connected input")
+        elif schedule.get("connection_from"):
+            raise HTTPException(status_code=409, detail="A connected schedule can only run from its verified queue")
         allow_large_csv = schedule.get("large_csv_inputs") is True
         if allow_large_csv:
             try:
@@ -4306,6 +4346,8 @@ def run_reusable_workflow(workflow_id: str, spec: ReusableWorkflowRunSpec, reque
         "sheet_name": sheet_name,
         "formula_count": strict_workbook.count_formulas(raw) if Path(source_path).suffix.lower() == ".xlsx" else 0,
     }
+    if connection_lineage:
+        run["connection"] = connection_lineage
     if schedule_id is not None:
         run["automatic_schedule_id"] = schedule_id
         names = review.get("automatic_input_names")
@@ -4616,8 +4658,33 @@ def _public_automatic_schedule(record):
     inflight = record.get("folder_inflight")
     ledger = record.get("reconciliation_ledger")
     return {
-        **{key: value for key, value in record.items() if key not in {"zip_passphrase", "folder_ledger", "folder_inflight", "reconciliation_ledger", "incremental_ledger"}},
+        **{key: value for key, value in record.items() if key not in {
+            "zip_passphrase", "folder_ledger", "folder_inflight", "reconciliation_ledger",
+            "incremental_ledger", "connection_queue", "connection_dead_letters",
+            "connection_receipts", "connection_inflight", "connection_outbox_runs",
+        }},
         "folder_pending": {"name": inflight["name"], "run_id": inflight.get("run_id")} if inflight else None,
+        "connection_pending": [
+            {"id": item["id"], "upstream_schedule_id": item["upstream_schedule_id"],
+             "upstream_run_id": item["upstream_run_id"], "output_name": item.get("output_name"),
+             "created_at": item["created_at"], "attempts": item.get("attempts", 0),
+             "last_error": item.get("last_error")}
+            for item in record.get("connection_queue", [])
+        ],
+        "connection_dead_letters": [
+            {"id": item["id"], "upstream_schedule_id": item["upstream_schedule_id"],
+             "upstream_run_id": item["upstream_run_id"], "output_name": item.get("output_name"),
+             "created_at": item["created_at"], "attempts": item.get("attempts", 0),
+             "last_error": item.get("last_error"), "moved_at": item["moved_at"]}
+            for item in record.get("connection_dead_letters", [])
+        ],
+        "connection_backlog": _automatic_connection_backlog(record),
+        "last_success_at": record.get("last_success_at"),
+        "last_duration_seconds": record.get("last_duration_seconds"),
+        "connection_inflight": (
+            {key: value for key, value in record["connection_inflight"].items() if key != "sha256"}
+            if record.get("connection_inflight") else None
+        ),
         "passphrase_remembered": "zip_passphrase" in record,
         "reconciliation": ({"scope": ledger["scope"], "key": ledger["key"], "files": sorted(ledger["files"])}
                            if ledger else None),
@@ -4694,9 +4761,198 @@ def _automatic_next_due(record, now):
     return (due + interval * ((now - due) // interval + 1)).isoformat()
 
 
+def _automatic_connection_backlog(record, now=None):
+    now = now or datetime.now(timezone.utc)
+    queue = record.get("connection_queue", [])
+    oldest = min((item.get("created_at", "") for item in queue), default=None)
+    age_seconds = None
+    if oldest:
+        try:
+            age_seconds = max(0, int((now - datetime.fromisoformat(oldest)).total_seconds()))
+        except (TypeError, ValueError):
+            age_seconds = None
+    return {
+        "pending": len(queue),
+        "dead_letters": len(record.get("connection_dead_letters", [])),
+        "outbox_pending": record.get("connection_outbox_pending", 0),
+        "oldest_created_at": oldest,
+        "oldest_age_seconds": age_seconds,
+    }
+
+
+def _automatic_connection_outbox_waiting(connection_id, user):
+    for schedule in _automatic_schedules(user):
+        if any(item.get("connection_id") == connection_id and item.get("status") != "queued"
+               for targets in schedule.get("connection_outbox_runs", {}).values() for item in targets):
+            return True
+    return False
+
+
 @app.get("/desktop/reusable-workflows/automatic-schedules")
 def list_automatic_workflow_schedules(request: Request):
     return {"schedules": [_public_automatic_schedule(record) for record in _automatic_schedules(_reusable_workflow_user(request))]}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/connections")
+def connect_automatic_workflow_schedules(spec: AutomaticWorkflowConnectionSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm the workflow connection")
+    _, upstream = _automatic_schedule_record(spec.upstream_schedule_id, user)
+    downstream_path, downstream = _automatic_schedule_record(spec.downstream_schedule_id, user)
+    if upstream["state"] != "active" or downstream["state"] != "active":
+        raise HTTPException(status_code=409, detail="Both schedules must be active before connecting them")
+    if downstream.get("connection_from"):
+        raise HTTPException(status_code=409, detail="The downstream schedule already has a workflow connection")
+    records = _automatic_schedules(user)
+    if _automatic_connection_cycle(records, upstream["id"], downstream["id"]):
+        raise HTTPException(status_code=409, detail="This connection would create a workflow cycle")
+    history = []
+    for history_path in _record_files(HISTORY_DIR, "workflowrun_*.json"):
+        run = _read_record(history_path)
+        if run.get("automatic_schedule_id") == upstream["id"] and run.get("status") == "completed" and _record_is_owned(run, user):
+            history.append(run)
+    latest = max(history, key=lambda item: item.get("started_at", ""), default=None)
+    if latest is None:
+        raise HTTPException(status_code=409, detail="Run the upstream schedule successfully before connecting it")
+    _, table = _read_automatic_connection_output(latest, user, spec.output_name)
+    _validate_automatic_connection(upstream, downstream, table, spec.output_name, user)
+    downstream_workflow = _reusable_workflow_record(downstream["workflow_id"], user)
+    required = {downstream.get("column_mapping", {}).get(name, name)
+                for name in downstream_workflow["expected_columns"]}
+    downstream["input_columns"][0] = table.columns
+    downstream["input_formats"][0] = "csv"
+    downstream["extra_columns"][0] = [name for name in table.columns if name not in required]
+    connection = {
+        "id": uuid4().hex, "downstream_schedule_id": downstream["id"],
+        "output_name": spec.output_name, "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    upstream.setdefault("connections", []).append(connection)
+    downstream["connection_from"] = {
+        "upstream_schedule_id": upstream["id"], "connection_id": connection["id"],
+        "output_name": spec.output_name,
+    }
+    _write_record(RECIPES_DIR / f"{upstream['id']}.json", upstream)
+    _write_record(downstream_path, downstream)
+    return {"upstream": _public_automatic_schedule(upstream),
+            "downstream": _public_automatic_schedule(downstream)}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/connections/{connection_id}/remove")
+def disconnect_automatic_workflow_schedules(
+    schedule_id: str, connection_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    user = _reusable_workflow_user(request)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm the workflow disconnection")
+    path, upstream = _automatic_schedule_record(schedule_id, user)
+    connection = next((item for item in upstream.get("connections", []) if item["id"] == connection_id), None)
+    if connection is None:
+        raise HTTPException(status_code=404, detail="Workflow connection not found")
+    downstream_path, downstream = _automatic_schedule_record(connection["downstream_schedule_id"], user)
+    if upstream["state"] == "running" or downstream["state"] == "running":
+        raise HTTPException(status_code=409, detail="Wait for both schedules to finish before disconnecting")
+    if downstream.get("connection_queue") or downstream.get("connection_dead_letters"):
+        raise HTTPException(status_code=409, detail="Process or review the downstream backlog before disconnecting")
+    if _automatic_connection_outbox_waiting(connection_id, user):
+        raise HTTPException(status_code=409, detail="Wait for the upstream connection outbox to finish dispatching")
+    upstream["connections"] = [item for item in upstream["connections"] if item["id"] != connection_id]
+    downstream.pop("connection_from", None)
+    _write_record(path, upstream)
+    _write_record(downstream_path, downstream)
+    return {"upstream": _public_automatic_schedule(upstream),
+            "downstream": _public_automatic_schedule(downstream)}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/connections/queue/{queue_id}/skip")
+def skip_automatic_connection_item(
+    schedule_id: str, queue_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    user = _reusable_workflow_user(request)
+    path, record = _automatic_schedule_record(schedule_id, user)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm that the connected input was reviewed before skipping it")
+    if record.get("state") == "running":
+        raise HTTPException(status_code=409, detail="Wait for the schedule to finish before changing its queue")
+    item = next((entry for entry in record.get("connection_queue", []) if entry["id"] == queue_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Connected queue item not found")
+    inflight = record.get("connection_inflight")
+    uncertain_run = False
+    if inflight and inflight.get("queue_id") == queue_id and inflight.get("downstream_run_id"):
+        run_id = inflight["downstream_run_id"]
+        if re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id):
+            history_path = HISTORY_DIR / f"{run_id}.json"
+            if desktop_vault.exists(history_path):
+                prior_run = _read_record(history_path)
+                if prior_run.get("status") == "running":
+                    uncertain_run = True
+                if (prior_run.get("status") == "completed"
+                        and _automatic_completed_run_is_intact(prior_run, record["id"], user)):
+                    _acknowledge_automatic_connection(record, queue_id, run_id, prior_run)
+                    record["last_result"] = {
+                        "status": "connection_recovered", "at": datetime.now(timezone.utc).isoformat(),
+                        "run_id": run_id, "message": "The completed connected run passed its success gate and was acknowledged.",
+                    }
+                    record["state"] = "active"
+                    _write_record(path, record)
+                    return {"schedule": _public_automatic_schedule(record)}
+    reason = item.get("last_error") or (
+        "Prior run may have partial output; explicitly skipped after history review"
+        if uncertain_run else "Explicitly skipped after review"
+    )
+    _move_connection_to_dead_letter(record, item, reason)
+    _write_record(path, record)
+    return {"schedule": _public_automatic_schedule(record)}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/connections/dead-letters/{dead_id}/retry")
+def retry_automatic_connection_dead_letter(
+    schedule_id: str, dead_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    user = _reusable_workflow_user(request)
+    path, record = _automatic_schedule_record(schedule_id, user)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm that the archived connected input is ready to retry")
+    if record.get("state") == "running" or record.get("connection_inflight"):
+        raise HTTPException(status_code=409, detail="Resolve the current run before replaying an archived input")
+    dead_letters = record.setdefault("connection_dead_letters", [])
+    item = next((entry for entry in dead_letters if entry["id"] == dead_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Dead-letter item not found")
+    queue = record.setdefault("connection_queue", [])
+    if len(queue) >= 1000:
+        raise HTTPException(status_code=409, detail="The connected queue is full; process or skip queued items first")
+    dead_letters.remove(item)
+    replay = {key: value for key, value in item.items() if key != "moved_at"}
+    replay["last_error"] = None
+    replay["replayed_at"] = datetime.now(timezone.utc).isoformat()
+    queue.insert(0, replay)
+    if record.get("state") == "paused" and (record.get("last_result") or {}).get("status") in {
+        "failed", "blocked", "interrupted", "connection_queue_full", "connection_skipped",
+    } and not record.get("folder_inflight"):
+        record["state"] = "active"
+        record["next_due"] = datetime.now(timezone.utc).isoformat()
+    _write_record(path, record)
+    return {"schedule": _public_automatic_schedule(record)}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/connections/dead-letters/{dead_id}/delete")
+def delete_automatic_connection_dead_letter(
+    schedule_id: str, dead_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    user = _reusable_workflow_user(request)
+    path, record = _automatic_schedule_record(schedule_id, user)
+    if record.get("state") == "running":
+        raise HTTPException(status_code=409, detail="Wait for the schedule to finish before changing its archive")
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm permanent removal from the dead-letter archive")
+    dead_letters = record.setdefault("connection_dead_letters", [])
+    if not any(item["id"] == dead_id for item in dead_letters):
+        raise HTTPException(status_code=404, detail="Dead-letter item not found")
+    record["connection_dead_letters"] = [item for item in dead_letters if item["id"] != dead_id]
+    _write_record(path, record)
+    return {"schedule": _public_automatic_schedule(record)}
 
 
 @app.post("/desktop/reusable-workflows/delivery/inspect-folder")
@@ -4718,6 +4974,390 @@ def inspect_automatic_workflow_sqlite(spec: AutomaticScheduleSQLiteSpec, request
         raise HTTPException(status_code=400, detail=str(error)) from error
 
 
+def _read_automatic_schema_inputs(record, user, allow_large_csv):
+    inputs = record["inputs"]
+    candidate = None
+    connection_item = (record.get("connection_queue") or [None])[0]
+    connected_raw = None
+    if connection_item:
+        _automatic_schedule_record(connection_item["upstream_schedule_id"], user)
+        upstream_run = _read_record(HISTORY_DIR / f"{connection_item['upstream_run_id']}.json")
+        connected_raw, _ = _read_automatic_connection_output(
+            upstream_run, user, connection_item.get("output_name"),
+        )
+        if upstream_run.get("output_sha256") != connection_item.get("sha256"):
+            raise HTTPException(status_code=409, detail="The connected upstream output changed; inspect the queue again")
+        inputs = list(inputs)
+        inputs[0] = {**inputs[0], "kind": "local", "path": "connected-output.csv", "sheet_name": None}
+    if "folder_ledger" in record:
+        key = (record.get("folder_inflight") or {}).get("key")
+        if key is None:
+            found, _ = workflow_folder_inputs.next_changed(
+                inputs, record["folder_ledger"],
+                lambda item: (workflow_sqlite.snapshot(item["path"], item.get("table_name"))
+                              if item["kind"] == "sqlite"
+                              else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
+                after_key=record.get("folder_cursor"), preferred_key=record.get("folder_retry_key"),
+            )
+            if found is None:
+                raise HTTPException(status_code=409, detail="No changed folder input is available to review")
+            key = found["key"]
+        candidate = workflow_folder_inputs.read_candidate(
+            inputs, key,
+            lambda item: (workflow_sqlite.snapshot(item["path"], item.get("table_name"))
+                          if item["kind"] == "sqlite"
+                          else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
+            allow_large_csv=allow_large_csv,
+        )
+        inputs = [{**item, "path": candidate["names"][index]} if item["kind"] == "folder" else item
+                  for index, item in enumerate(inputs)]
+    contents = []
+    formats = []
+    for index, item in enumerate(inputs):
+        if index == 0 and connected_raw is not None:
+            raw = connected_raw
+        elif candidate is not None:
+            raw = candidate["contents"][index]
+        elif item["kind"] == "sqlite":
+            raw = workflow_sqlite.snapshot(item["path"], item.get("table_name"))
+        elif item["kind"] in {"local", "folder"}:
+            raw = workflow_schedule_files.read_input(item["path"], allow_large_csv=allow_large_csv)
+        else:
+            raw = _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]
+        contents.append(raw)
+        formats.append("csv" if index == 0 and connection_item else
+                       "sqlite" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower().lstrip("."))
+    return inputs, candidate, contents, formats, connection_item
+
+
+def _prepare_automatic_schema_review(record, user):
+    workflow = _reusable_workflow_record(record["workflow_id"], user)
+    if workflow.get("status") != "approved":
+        raise HTTPException(status_code=409, detail="Restore the approved workflow version before reviewing its schema")
+    inputs, candidate, contents, formats, connection_item = _read_automatic_schema_inputs(
+        record, user, record.get("large_csv_inputs") is True,
+    )
+    created = []
+    try:
+        _, columns = _automatic_schedule_inputs(
+            inputs, user, created, contents, record["id"],
+            allow_large_csv=record.get("large_csv_inputs") is True,
+        )
+        token = jwt.encode({
+            "sub": str(user["id"]), "schedule_id": record["id"], "workflow_id": workflow["id"],
+            "fingerprints": [hashlib.sha256(data).hexdigest() for data in contents],
+            "formats": formats, "columns": columns, "folder_signature": candidate["signature"] if candidate else None,
+            "connection_queue_id": connection_item["id"] if connection_item else None,
+            "iat": datetime.now(timezone.utc), "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+        }, _reusable_workflow_key(), algorithm="HS256")
+        expected = [workflow["expected_columns"], *[item["expected_columns"] for item in _workflow_templates(workflow)]]
+        suggestions = [workflow_quality.match_columns(wanted, actual) for wanted, actual in zip(expected, columns)]
+        return {
+            "review_token": token,
+            "inputs": [{"format": formats[index], "columns": columns[index],
+                        "expected_columns": expected[index],
+                        "suggestions": suggestions[index]} for index in range(len(columns))],
+            "folder_input": Path(candidate["names"][0]).name if candidate else None,
+            "connected_run_id": connection_item["upstream_run_id"] if connection_item else None,
+        }
+    except workflow_schedule_files.ScheduleFileError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    finally:
+        _remove_automatic_schedule_inputs(created)
+
+
+def _read_automatic_connection_output(run, user, output_name):
+    if (run.get("type") != "reusable_workflow_run" or run.get("status") != "completed"
+            or not _record_is_owned(run, user)):
+        raise HTTPException(status_code=409, detail="Choose a completed output owned by this account")
+    if run.get("output_manifest"):
+        if not output_name or not any(item.get("name") == output_name for item in run["output_manifest"]):
+            raise HTTPException(status_code=400, detail="Choose one of the upstream run's named outputs")
+        path = OUTPUTS_DIR / f"{run['id']}.branchpack"
+        try:
+            bundle = desktop_vault.read_bytes(path)
+            if hashlib.sha256(bundle).hexdigest() != run.get("output_sha256"):
+                raise HTTPException(status_code=409, detail="The upstream output failed its integrity check")
+            with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+                info = archive.getinfo(f"{output_name}.csv")
+                if info.file_size > 100 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="Connected outputs are limited to 100 MiB")
+                data = archive.read(info)
+        except (OSError, KeyError, zipfile.BadZipFile, desktop_vault.DesktopVaultError) as error:
+            raise HTTPException(status_code=409, detail="The selected named output is unavailable") from error
+    else:
+        if output_name is not None:
+            raise HTTPException(status_code=400, detail="This upstream run has one output; do not select a named branch")
+        try:
+            path = Path(run.get("output_path", ""))
+            if path not in {OUTPUTS_DIR / f"{run['id']}.csv"}:
+                raise HTTPException(status_code=409, detail="Only CSV workflow outputs can be connected")
+            data = desktop_vault.read_bytes(path)
+            if hashlib.sha256(data).hexdigest() != run.get("output_sha256"):
+                raise HTTPException(status_code=409, detail="The upstream output failed its integrity check")
+        except (OSError, desktop_vault.DesktopVaultError) as error:
+            raise HTTPException(status_code=409, detail="The upstream output is unavailable") from error
+    if len(data) > 100 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Connected outputs are limited to 100 MiB")
+    try:
+        return data, strict_workflow.read_csv(data)
+    except strict_workflow.WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail="The selected output is not a supported CSV table") from error
+
+
+def _validate_automatic_connection(upstream, downstream, output_table, output_name, user):
+    if upstream["id"] == downstream["id"]:
+        raise HTTPException(status_code=400, detail="A schedule cannot connect to itself")
+    if downstream.get("large_csv_inputs") or any(item.get("kind") in {"folder", "sqlite"} for item in downstream["inputs"]):
+        raise HTTPException(status_code=400, detail="Connected schedules currently require standard vault or exact-file inputs, not large-file, folder or SQLite inputs")
+    if output_name is not None and not output_name:
+        raise HTTPException(status_code=400, detail="Choose a named output")
+    workflow_mapping = downstream.get("column_mapping", {})
+    downstream_workflow = _reusable_workflow_record(downstream["workflow_id"], user)
+    required = [workflow_mapping.get(name, name) for name in downstream_workflow["expected_columns"]]
+    if any(name not in output_table.columns for name in required):
+        raise HTTPException(status_code=409, detail="The upstream output is missing columns required by the downstream workflow")
+    extras = [name for name in output_table.columns if name not in required]
+    if extras and not downstream.get("allow_extra_columns"):
+        raise HTTPException(status_code=409, detail="The downstream schedule does not allow the upstream output's additional columns")
+
+
+def _automatic_connection_cycle(records, upstream_id, downstream_id):
+    graph = {item["id"]: [connection["downstream_schedule_id"] for connection in item.get("connections", [])]
+             for item in records}
+    pending = [downstream_id]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current == upstream_id:
+            return True
+        if current not in seen:
+            seen.add(current)
+            pending.extend(graph.get(current, []))
+    return False
+
+
+def _prepare_automatic_connection_outbox(run_path, run, upstream):
+    run["connection_gate"] = {
+        "status": "passed", "evaluated_at": datetime.now(timezone.utc).isoformat(),
+        "checks": [
+            "workflow_completed", "blocking_quality_rules",
+            "change_report_passed" if run.get("change_report") else "change_report_not_configured",
+        ],
+        "delivery_required": False,
+    }
+    run["connection_outbox"] = [
+        {"connection_id": item["id"], "downstream_schedule_id": item["downstream_schedule_id"],
+         "output_name": item.get("output_name"), "status": "pending"}
+        for item in upstream.get("connections", [])
+    ]
+    if run["connection_outbox"]:
+        outboxes = upstream.setdefault("connection_outbox_runs", {})
+        outboxes[run["id"]] = [dict(item) for item in run["connection_outbox"]]
+    upstream["connection_outbox_pending"] = sum(
+        item.get("status") != "queued"
+        for targets in upstream.get("connection_outbox_runs", {}).values() for item in targets
+    )
+    upstream["connection_outbox_errors"] = []
+    _write_record(RECIPES_DIR / f"{upstream['id']}.json", upstream)
+    _write_record(run_path, run)
+
+
+def _dispatch_automatic_connection_outbox(run_path, run, user, source_record=None):
+    if run.get("connection_gate", {}).get("status") != "passed":
+        return False
+    try:
+        _, upstream = _automatic_schedule_record(run["automatic_schedule_id"], user)
+    except HTTPException as error:
+        if error.status_code != 404:
+            raise
+        return False
+    if run.get("id") not in upstream.get("connection_outbox_runs", {}):
+        return False
+    run["connection_outbox"] = [
+        dict(item) for item in upstream["connection_outbox_runs"][run["id"]]
+    ]
+    changed = False
+    for delivery in run.get("connection_outbox", []):
+        if delivery.get("status") == "queued":
+            continue
+        try:
+            downstream_path, downstream = _automatic_schedule_record(delivery["downstream_schedule_id"], user)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+            delivery["last_error"] = "Downstream schedule is no longer available"
+            delivery["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+            _write_record(run_path, run)
+            changed = True
+            continue
+        queue = downstream.setdefault("connection_queue", [])
+        duplicate = next((item for item in queue if item["upstream_run_id"] == run["id"]
+                         and item["connection_id"] == delivery["connection_id"]), None)
+        if duplicate is None:
+            if len(queue) >= 1000:
+                downstream["state"] = "paused"
+                downstream["last_result"] = {
+                    "status": "connection_queue_full", "at": datetime.now(timezone.utc).isoformat(),
+                    "message": "The connection backlog reached its 1000-item limit. Skip or process queued items to make room.",
+                }
+                delivery["last_error"] = "Downstream queue is full"
+                delivery["last_attempt_at"] = datetime.now(timezone.utc).isoformat()
+                _write_record(downstream_path, downstream)
+                _write_record(run_path, run)
+                changed = True
+                continue
+            queue.append({
+                "id": uuid4().hex, "connection_id": delivery["connection_id"],
+                "upstream_schedule_id": run["automatic_schedule_id"], "upstream_run_id": run["id"],
+                "output_name": delivery.get("output_name"), "sha256": run.get("output_sha256"),
+                "created_at": datetime.now(timezone.utc).isoformat(), "attempts": 0,
+                "last_error": None,
+            })
+            if downstream["state"] == "active":
+                downstream["next_due"] = datetime.now(timezone.utc).isoformat()
+            _write_record(downstream_path, downstream)
+        delivery["status"] = "queued"
+        delivery["queued_at"] = datetime.now(timezone.utc).isoformat()
+        delivery.pop("last_error", None)
+        delivery.pop("last_attempt_at", None)
+        _write_record(run_path, run)
+        changed = True
+    remaining = [dict(item) for item in run.get("connection_outbox", [])
+                 if item.get("status") != "queued"]
+    outboxes = upstream.setdefault("connection_outbox_runs", {})
+    if remaining:
+        outboxes[run["id"]] = remaining
+    else:
+        outboxes.pop(run["id"], None)
+    upstream["connection_outbox_pending"] = sum(
+        item.get("status") != "queued"
+        for targets in outboxes.values() for item in targets
+    )
+    upstream["connection_outbox_errors"] = [
+        {"connection_id": item["connection_id"],
+         "downstream_schedule_id": item["downstream_schedule_id"],
+         "message": item["last_error"]}
+        for targets in outboxes.values() for item in targets
+        if item.get("status") != "queued" and item.get("last_error")
+    ]
+    _write_record(RECIPES_DIR / f"{upstream['id']}.json", upstream)
+    if source_record is not None:
+        source_record["connection_outbox_runs"] = outboxes
+        source_record["connection_outbox_pending"] = upstream["connection_outbox_pending"]
+        source_record["connection_outbox_errors"] = upstream["connection_outbox_errors"]
+    return changed
+
+
+def _recover_automatic_connection_outboxes(user):
+    for schedule in _automatic_schedules(user):
+        for run_id in list(schedule.get("connection_outbox_runs", {})):
+            if not re.fullmatch(r"workflowrun_[0-9a-f]{32}", run_id):
+                continue
+            path = HISTORY_DIR / f"{run_id}.json"
+            if not desktop_vault.exists(path):
+                schedule["connection_outbox_errors"] = [{
+                    "connection_id": item["connection_id"],
+                    "downstream_schedule_id": item["downstream_schedule_id"],
+                    "message": "Source run history is unavailable",
+                } for item in schedule["connection_outbox_runs"][run_id]]
+                _write_record(RECIPES_DIR / f"{schedule['id']}.json", schedule)
+                continue
+            run = _read_record(path)
+            if (run.get("type") != "reusable_workflow_run" or run.get("status") != "completed"
+                    or run.get("automatic_schedule_id") != schedule["id"] or not _record_is_owned(run, user)):
+                schedule["connection_outbox_errors"] = [{
+                    "connection_id": item["connection_id"],
+                    "downstream_schedule_id": item["downstream_schedule_id"],
+                    "message": "Source run cannot be verified for dispatch",
+                } for item in schedule["connection_outbox_runs"][run_id]]
+                _write_record(RECIPES_DIR / f"{schedule['id']}.json", schedule)
+                continue
+            if run.get("connection_gate", {}).get("status") != "passed":
+                run["connection_gate"] = {
+                    "status": "passed", "evaluated_at": datetime.now(timezone.utc).isoformat(),
+                    "checks": [
+                        "workflow_completed", "blocking_quality_rules",
+                        "change_report_passed" if run.get("change_report") else "change_report_not_configured",
+                    ],
+                    "delivery_required": False,
+                }
+            _dispatch_automatic_connection_outbox(path, run, user)
+
+
+def _acknowledge_automatic_connection(record, queue_id, downstream_run_id, run=None):
+    queue = record.setdefault("connection_queue", [])
+    item = next((entry for entry in queue if entry["id"] == queue_id), None)
+    if item is None:
+        return
+    queue.remove(item)
+    receipts = record.setdefault("connection_receipts", {})
+    receipt_key = f"{item['connection_id']}:{item['upstream_run_id']}"
+    receipts[receipt_key] = {
+        "connection_id": item["connection_id"], "downstream_run_id": downstream_run_id,
+        "upstream_schedule_id": item["upstream_schedule_id"],
+        "upstream_run_id": item["upstream_run_id"], "output_name": item.get("output_name"),
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    while len(receipts) > 1000:
+        receipts.pop(next(iter(receipts)))
+    record.pop("connection_inflight", None)
+    if run and run.get("connection"):
+        record["last_connection"] = run["connection"]
+    if run and run.get("finished_at"):
+        record["last_success_at"] = run["finished_at"]
+        try:
+            started = datetime.fromisoformat(run["started_at"])
+            finished = datetime.fromisoformat(run["finished_at"])
+            record["last_duration_seconds"] = max(0, round((finished - started).total_seconds(), 2))
+        except (KeyError, TypeError, ValueError):
+            record["last_duration_seconds"] = None
+
+
+def _move_connection_to_dead_letter(record, queue_item, reason):
+    dead_letters = record.setdefault("connection_dead_letters", [])
+    if len(dead_letters) >= 1000:
+        raise HTTPException(status_code=409, detail="The dead-letter archive is full; delete archived items before skipping another run")
+    queue = record.setdefault("connection_queue", [])
+    queue[:] = [item for item in queue if item["id"] != queue_item["id"]]
+    dead_letters.append({
+        **queue_item, "last_error": reason,
+        "moved_at": datetime.now(timezone.utc).isoformat(),
+    })
+    if record.get("connection_inflight", {}).get("queue_id") == queue_item["id"]:
+        record.pop("connection_inflight", None)
+    if record.get("state") == "paused" and (record.get("last_result") or {}).get("status") in {
+        "failed", "blocked", "interrupted", "connection_queue_full", "schema_review_required",
+    }:
+        record["state"] = "active"
+        record["next_due"] = datetime.now(timezone.utc).isoformat()
+    record["last_result"] = {
+        "status": "connection_skipped", "at": datetime.now(timezone.utc).isoformat(),
+        "message": "A connected input was explicitly moved to the dead-letter archive.",
+        "upstream_run_id": queue_item["upstream_run_id"],
+    }
+
+
+def _automatic_completed_run_is_intact(run, schedule_id, user):
+    if (run.get("type") != "reusable_workflow_run" or run.get("status") != "completed"
+            or run.get("automatic_schedule_id") != schedule_id or not _record_is_owned(run, user)
+            or run.get("connection_gate", {}).get("status") != "passed"):
+        return False
+    expected_hash = run.get("output_sha256")
+    if not isinstance(expected_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+        return False
+    path = (OUTPUTS_DIR / f"{run['id']}.branchpack" if run.get("output_manifest")
+            else Path(run.get("output_path", "")))
+    allowed = {OUTPUTS_DIR / f"{run['id']}{suffix}" for suffix in (".csv", ".xlsx", ".branchpack")}
+    if path not in allowed or not desktop_vault.exists(path):
+        return False
+    try:
+        return secrets.compare_digest(hashlib.sha256(desktop_vault.read_bytes(path)).hexdigest(), expected_hash)
+    except (OSError, desktop_vault.DesktopVaultError):
+        logger.exception("Could not verify a connected workflow run during recovery")
+        return False
+
+
 @app.post("/desktop/reusable-workflows/automatic-schedules/calendar-preview")
 def preview_automatic_workflow_calendar(spec: AutomaticScheduleCalendarSpec, request: Request):
     _reusable_workflow_user(request)
@@ -4727,6 +5367,86 @@ def preview_automatic_workflow_calendar(spec: AutomaticScheduleCalendarSpec, req
         return {"upcoming": [item.astimezone(zone).isoformat() for item in times]}
     except workflow_calendar.CalendarError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/schema-review")
+def review_automatic_workflow_schema(schedule_id: str, request: Request):
+    user = _reusable_workflow_user(request)
+    _, record = _automatic_schedule_record(schedule_id, user)
+    if record.get("state") != "paused" or (record.get("last_result") or {}).get("status") != "schema_review_required":
+        raise HTTPException(status_code=409, detail="This schedule is not waiting for schema approval")
+    return _prepare_automatic_schema_review(record, user)
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/schema-approve")
+def approve_automatic_workflow_schema(schedule_id: str, spec: AutomaticScheduleSchemaReviewSpec, request: Request):
+    user = _reusable_workflow_user(request)
+    path, record = _automatic_schedule_record(schedule_id, user)
+    if not spec.confirm or not spec.review_token:
+        raise HTTPException(status_code=400, detail="Review the schema and confirm its approval")
+    if record.get("state") != "paused" or (record.get("last_result") or {}).get("status") != "schema_review_required":
+        raise HTTPException(status_code=409, detail="This schedule is not waiting for schema approval")
+    try:
+        reviewed = jwt.decode(spec.review_token, _reusable_workflow_key(), algorithms=["HS256"],
+                              options={"require": ["sub", "schedule_id", "workflow_id", "fingerprints", "formats", "columns", "iat", "exp"]})
+    except jwt.PyJWTError as error:
+        raise HTTPException(status_code=409, detail="Schema review expired; review the inputs again") from error
+    if (reviewed["sub"] != str(user["id"]) or reviewed["schedule_id"] != record["id"]
+            or reviewed["workflow_id"] != record["workflow_id"]):
+        raise HTTPException(status_code=409, detail="Schema review does not match this schedule")
+    inputs, candidate, contents, formats, connection_item = _read_automatic_schema_inputs(
+        record, user, record.get("large_csv_inputs") is True,
+    )
+    columns = []
+    created = []
+    try:
+        paths, columns = _automatic_schedule_inputs(
+            inputs, user, created, contents, record["id"],
+            allow_large_csv=record.get("large_csv_inputs") is True,
+        )
+        current_fingerprints = [hashlib.sha256(data).hexdigest() for data in contents]
+        if (current_fingerprints != reviewed["fingerprints"] or formats != reviewed["formats"]
+                or columns != reviewed["columns"]
+                or (candidate["signature"] if candidate else None) != reviewed.get("folder_signature")
+                or (connection_item["id"] if connection_item else None) != reviewed.get("connection_queue_id")):
+            raise HTTPException(status_code=409, detail="Inputs changed since schema review; inspect them again")
+        workflow = _reusable_workflow_record(record["workflow_id"], user)
+        expected = workflow["expected_columns"]
+        mapping = spec.column_mapping
+        if set(mapping) != set(expected) or any(not isinstance(value, str) or not value for value in mapping.values()):
+            raise HTTPException(status_code=400, detail="Choose a current input column for each required workflow column")
+        if len(set(mapping.values())) != len(mapping):
+            raise HTTPException(status_code=400, detail="Each workflow column must map to a different input column")
+        preview = _automatic_schedule_review(
+            workflow, inputs, paths, mapping, request, allow_large_csv=record.get("large_csv_inputs") is True,
+        )
+        extras = [preview["extra_columns"]] + [
+            [column for column in columns[index + 1] if column not in template["expected_columns"]]
+            for index, template in enumerate(_workflow_templates(workflow))
+        ]
+        if any(extras) and not spec.allow_extra_columns:
+            raise HTTPException(status_code=400, detail="Explicitly allow the reviewed additional columns or map/review the inputs again")
+        record["input_columns"] = columns
+        record["input_formats"] = formats
+        record["column_mapping"] = mapping
+        record["allow_extra_columns"] = spec.allow_extra_columns
+        record["extra_columns"] = extras
+        record["schema_approved_at"] = datetime.now(timezone.utc).isoformat()
+        if candidate:
+            record["folder_retry_key"] = candidate["key"]
+            record.pop("folder_inflight", None)
+        if connection_item:
+            record.pop("connection_inflight", None)
+        record["last_result"] = {
+            "status": "schema_approved", "at": datetime.now(timezone.utc).isoformat(),
+            "message": "Reviewed format, columns and mapping were approved. Resume to retry the input.",
+        }
+        _write_record(path, record)
+        return {"schedule": _public_automatic_schedule(record), "quality_findings": preview["quality_findings"]}
+    except workflow_schedule_files.ScheduleFileError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    finally:
+        _remove_automatic_schedule_inputs(created)
 
 
 @app.post("/desktop/reusable-workflows/automatic-schedules")
@@ -4837,6 +5557,13 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         "workflow_name": workflow["name"], "workflow_version": workflow["version"],
         "inputs": inputs, "input_columns": columns, "column_mapping": spec.column_mapping,
         "extra_columns": extras,
+        "connection_outputs": ([item["name"] for item in workflow.get("branch_graph", {}).get("outputs", [])]
+                               if workflow.get("branch_graph") else []),
+        "input_formats": [
+            "sqlite" if item["kind"] == "sqlite" else
+            Path(item["sample_path"] if item["kind"] == "folder" else item["path"]).suffix.lower().lstrip(".")
+            for item in inputs
+        ],
         "output_folder": spec.output_folder or None, "delivery_format": spec.delivery_format, "interval_days": spec.interval_days,
         "next_due": due.isoformat(), "state": "active", "last_result": None,
     }
@@ -4852,6 +5579,8 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         record["calendar"] = spec.calendar
     if any(item["kind"] == "folder" for item in inputs):
         record["folder_ledger"] = {}
+    record["connection_queue"] = []
+    record["connection_receipts"] = {}
     if workflow.get("branch_graph"):
         record["delivery_outputs"] = spec.delivery_outputs
     if folder_identity is not None:
@@ -4977,6 +5706,9 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
     if action == "remove":
         if record["state"] == "running":
             raise HTTPException(status_code=409, detail="A running schedule cannot be removed")
+        if (record.get("connections") or record.get("connection_from") or record.get("connection_queue")
+                or record.get("connection_dead_letters") or record.get("connection_outbox_runs")):
+            raise HTTPException(status_code=409, detail="Disconnect workflow connections and clear the downstream backlog before removing this schedule")
         _delete_record(path)
         return {"removed": True}
     if action in {"remember-passphrase", "forget-passphrase"}:
@@ -5000,6 +5732,10 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
     elif action == "resume" and record["state"] == "paused":
         if record.get("folder_inflight"):
             raise HTTPException(status_code=409, detail="Resolve the interrupted folder input before resuming")
+        if record.get("connection_inflight"):
+            raise HTTPException(status_code=409, detail="Review the connected run before retrying its queued input")
+        if (record.get("last_result") or {}).get("status") == "schema_review_required":
+            raise HTTPException(status_code=409, detail="Review and approve the changed input schema before resuming")
         workflow = _reusable_workflow_record(record["workflow_id"], user)
         if workflow.get("status") != "approved":
             raise HTTPException(status_code=409, detail="Restore the approved workflow version before resuming")
@@ -5011,6 +5747,35 @@ def change_automatic_workflow_schedule(schedule_id: str, action: str, request: R
             except workflow_schedule_files.ScheduleFileError as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
         record["state"] = "active"
+    elif action == "retry-connection" and record["state"] == "paused" and record.get("connection_inflight"):
+        if not spec or not spec.confirm:
+            raise HTTPException(status_code=400, detail="Confirm that you reviewed connected-run history before retrying")
+        inflight = record["connection_inflight"]
+        downstream_run_id = inflight.get("downstream_run_id")
+        if downstream_run_id and re.fullmatch(r"workflowrun_[0-9a-f]{32}", downstream_run_id):
+            history_path = HISTORY_DIR / f"{downstream_run_id}.json"
+            if desktop_vault.exists(history_path):
+                prior_run = _read_record(history_path)
+                if prior_run.get("status") == "completed":
+                    if prior_run.get("connection_gate", {}).get("status") != "passed":
+                        raise HTTPException(status_code=409, detail="The completed run failed its success gate; skip it after review instead of retrying automatically")
+                    if not _automatic_completed_run_is_intact(prior_run, record["id"], user):
+                        raise HTTPException(status_code=409, detail="The prior connected run cannot be verified; do not retry it automatically")
+                    _acknowledge_automatic_connection(record, inflight["queue_id"], downstream_run_id, prior_run)
+                    record["last_result"] = {
+                        "status": "connection_recovered", "at": datetime.now(timezone.utc).isoformat(),
+                        "run_id": downstream_run_id, "message": "The completed connected run was verified.",
+                    }
+                    record["state"] = "active"
+                    _write_record(path, record)
+                    return {"schedule": _public_automatic_schedule(record)}
+                if prior_run.get("status") == "running":
+                    raise HTTPException(status_code=409, detail="The connected run is still marked running; inspect history before retrying")
+                if prior_run.get("status") == "blocked":
+                    raise HTTPException(status_code=409, detail="The connected run was blocked by quality rules; skip it or revise the approved workflow before retrying")
+        record.pop("connection_inflight", None)
+        record["state"] = "active"
+        record["next_due"] = datetime.now(timezone.utc).isoformat()
     elif action in {"mark-processed", "retry-input"} and record["state"] == "paused" and record.get("folder_inflight"):
         if not spec or not spec.confirm:
             raise HTTPException(status_code=400, detail="Confirm the reconciliation choice")
@@ -5060,6 +5825,25 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
     records = _automatic_schedules(user)
     interrupted = next((item for item in records if item["state"] == "running"), None)
     if interrupted:
+        connection_inflight = interrupted.get("connection_inflight")
+        if connection_inflight and connection_inflight.get("downstream_run_id"):
+            downstream_run_id = connection_inflight["downstream_run_id"]
+            if re.fullmatch(r"workflowrun_[0-9a-f]{32}", downstream_run_id):
+                history_path = HISTORY_DIR / f"{downstream_run_id}.json"
+                if desktop_vault.exists(history_path):
+                    downstream_run = _read_record(history_path)
+                    if _automatic_completed_run_is_intact(downstream_run, interrupted["id"], user):
+                        _acknowledge_automatic_connection(
+                            interrupted, connection_inflight["queue_id"], downstream_run_id, downstream_run,
+                        )
+                        interrupted["state"] = "active"
+                        interrupted["last_result"] = {
+                            "status": "connection_recovered", "at": now.isoformat(),
+                            "run_id": downstream_run_id,
+                            "message": "A completed connected run was verified and removed from the backlog.",
+                        }
+                        _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                        return {"schedule": _public_automatic_schedule(interrupted)}
         inflight = interrupted.get("folder_inflight")
         if inflight and inflight.get("recovery_protocol") == 1:
             run_id = inflight.get("run_id")
@@ -5116,8 +5900,11 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         }
         _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
         return {"schedule": _public_automatic_schedule(interrupted)}
-    due = [item for item in records if item["state"] == "active"
-           and datetime.fromisoformat(item["next_due"]) <= now]
+    _recover_automatic_connection_outboxes(user)
+    records = _automatic_schedules(user)
+    due = [item for item in records if item["state"] == "active" and not item.get("connection_outbox_runs")
+           and (item.get("connection_queue")
+                or (not item.get("connection_from") and datetime.fromisoformat(item["next_due"]) <= now))]
     record = min(due, key=lambda item: (item.get("last_checked", ""), item["next_due"], item["id"])) if due else None
     if record is None:
         monitored = [item for item in records if item["state"] == "active" and item.get("freshness_hours") is not None]
@@ -5161,14 +5948,38 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         return {"schedule": _public_automatic_schedule(record)}
     record["state"] = "running"
     record["last_started"] = now.isoformat()
+    connection_item = (record.get("connection_queue") or [None])[0]
+    if connection_item:
+        connection_item["attempts"] = connection_item.get("attempts", 0) + 1
+        connection_item["last_attempt_at"] = now.isoformat()
+        connection_item["last_error"] = None
+        record["connection_inflight"] = {
+            "queue_id": connection_item["id"], "upstream_run_id": connection_item["upstream_run_id"],
+            "downstream_run_id": None,
+        }
     _write_record(path, record)
     created = []
     candidate = None
+    run = None
     try:
         workflow = _reusable_workflow_record(record["workflow_id"], user)
         if workflow.get("status") != "approved":
             raise HTTPException(status_code=409, detail="The scheduled workflow version is no longer approved")
-        inputs = record["inputs"]
+        inputs = list(record["inputs"])
+        if connection_item:
+            _automatic_schedule_record(connection_item["upstream_schedule_id"], user)
+            upstream_run = _read_record(HISTORY_DIR / f"{connection_item['upstream_run_id']}.json")
+            data, _ = _read_automatic_connection_output(upstream_run, user, connection_item.get("output_name"))
+            if upstream_run.get("output_sha256") != connection_item.get("sha256"):
+                raise HTTPException(status_code=409, detail="The connected upstream output digest no longer matches its queue record")
+            snapshot = UPLOAD_DIR / f"workflowconnection_{connection_item['id']}.csv"
+            desktop_vault.write_encrypted_bytes(snapshot, data)
+            _write_file_owner(snapshot, user)
+            _write_record(Path(str(snapshot) + ".meta.json"), {
+                "owner": {"user_id": str(user["id"])}, "automatic_schedule_id": record["id"],
+                "connection_id": connection_item["connection_id"], "upstream_run_id": connection_item["upstream_run_id"],
+            })
+            inputs[0] = {**inputs[0], "kind": "vault", "path": str(snapshot), "sheet_name": None}
         large_csv = record.get("large_csv_inputs") is True
         if large_csv:
             try:
@@ -5187,6 +5998,7 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                     resource_check=(lambda size: workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], size))
                     if large_csv else None,
                     after_key=record.get("folder_cursor"),
+                    preferred_key=record.get("folder_retry_key"),
                 )
             except workflow_folder_inputs.FolderWaiting as error:
                 record["state"] = "active"
@@ -5210,8 +6022,21 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
             inputs, user, created, candidate["contents"] if candidate else None, record["id"],
             allow_large_csv=large_csv,
         )
-        if columns != record["input_columns"]:
-            raise HTTPException(status_code=409, detail="Input columns changed; review and recreate the schedule")
+        formats = [
+            "sqlite" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower().lstrip(".")
+            for item in inputs
+        ]
+        if columns != record.get("input_columns") or formats != record.get("input_formats"):
+            record["state"] = "paused"
+            record["last_result"] = {
+                "status": "schema_review_required", "at": datetime.now(timezone.utc).isoformat(),
+                "message": "Input columns changed or file format changed. Review and approve the new schema before retrying.",
+            }
+            if candidate:
+                record["folder_retry_key"] = candidate["key"]
+                record.pop("folder_inflight", None)
+            _write_record(path, record)
+            return {"schedule": _public_automatic_schedule(record)}
         preview = _automatic_schedule_review(workflow, inputs, paths, record["column_mapping"], request, allow_large_csv=large_csv)
         if large_csv:
             try:
@@ -5220,6 +6045,15 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                 raise HTTPException(status_code=400, detail=str(error)) from error
         scheduled_review = jwt.decode(preview["review_token"], _reusable_workflow_key(), algorithms=["HS256"])
         scheduled_review["automatic_schedule_id"] = record["id"]
+        if connection_item:
+            scheduled_review["automatic_connection"] = {
+                "connection_id": connection_item["connection_id"], "queue_id": connection_item["id"],
+                "upstream_schedule_id": connection_item["upstream_schedule_id"],
+                "upstream_run_id": connection_item["upstream_run_id"],
+                "output_name": connection_item.get("output_name"), "sha256": connection_item["sha256"],
+            }
+            record["connection_inflight"]["downstream_run_id"] = scheduled_review["run_id"]
+            _write_record(path, record)
         if candidate:
             scheduled_review["automatic_input_names"] = [Path(name).name for name in candidate["names"]]
             record["folder_inflight"]["run_id"] = scheduled_review["run_id"]
@@ -5258,8 +6092,28 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                 record["last_result"]["status"] = "change_report_failed"
                 reason = f": {error}" if isinstance(error, strict_workflow.WorkflowValidationError) else "."
                 record["last_result"]["message"] = f"The output was created, but its change report failed{reason} Inspect history before retrying."
+                run["connection_gate"] = {
+                    "status": "failed", "evaluated_at": datetime.now(timezone.utc).isoformat(),
+                    "failed_check": "configured_change_report",
+                }
+                _write_record(HISTORY_DIR / f"{run['id']}.json", run)
+                if connection_item:
+                    connection_item["last_error"] = record["last_result"]["message"]
                 _write_record(path, record)
                 return {"schedule": _public_automatic_schedule(record)}
+        if run["status"] == "completed":
+            run_path = HISTORY_DIR / f"{run['id']}.json"
+            _prepare_automatic_connection_outbox(run_path, run, record)
+            if connection_item:
+                _acknowledge_automatic_connection(record, connection_item["id"], run["id"], run)
+                record["last_result"]["connection"] = run["connection"]
+            record["last_success_at"] = run.get("finished_at") or datetime.now(timezone.utc).isoformat()
+            try:
+                started = datetime.fromisoformat(run["started_at"])
+                finished = datetime.fromisoformat(record["last_success_at"])
+                record["last_duration_seconds"] = max(0, round((finished - started).total_seconds(), 2))
+            except (KeyError, TypeError, ValueError):
+                record["last_duration_seconds"] = None
         if run["status"] == "completed" and record.get("warn_unmatched_joins"):
             unmatched = sum(step.get("unmatched_rows", 0) for step in run.get("steps", [])
                             if step.get("action") == "join")
@@ -5276,6 +6130,13 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         if run["status"] != "completed":
             record["state"] = "paused"
             record["last_result"]["message"] = "The run was stopped by data-quality rules; review the run before resuming."
+            run["connection_gate"] = {
+                "status": "failed", "evaluated_at": datetime.now(timezone.utc).isoformat(),
+                "failed_check": "blocking_quality_rules" if run["status"] == "blocked" else "workflow_completed",
+            }
+            _write_record(HISTORY_DIR / f"{run['id']}.json", run)
+            if connection_item:
+                connection_item["last_error"] = record["last_result"]["message"]
         else:
             if candidate:
                 record["folder_ledger"][candidate["key"]] = candidate["signature"]
@@ -5328,9 +6189,17 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         message = error.detail if isinstance(error, HTTPException) and isinstance(error.detail, str) else str(error)
         record["state"] = "paused"
         record["last_result"] = {"status": "failed", "at": datetime.now(timezone.utc).isoformat(), "message": message}
+        if connection_item:
+            connection_item["last_error"] = message
     if candidate and record["state"] == "active":
         record.pop("folder_inflight", None)
+        record.pop("folder_retry_key", None)
     _write_record(path, record)
+    if run and run.get("status") == "completed" and run.get("connection_gate", {}).get("status") == "passed":
+        _dispatch_automatic_connection_outbox(
+            HISTORY_DIR / f"{run['id']}.json", run, user, source_record=record,
+        )
+        _write_record(path, record)
     return {"schedule": _public_automatic_schedule(record)}
 
 
@@ -5359,6 +6228,23 @@ def delete_reusable_workflow_run(run_id: str, spec: ReusableWorkflowApprovalSpec
     history_path, run = _owned_record(HISTORY_DIR, run_id, user)
     if run.get("type") != "reusable_workflow_run" or run.get("id") != run_id:
         raise HTTPException(status_code=404, detail="Run not found")
+    if any(item.get("status") != "queued" for item in run.get("connection_outbox", [])):
+        raise HTTPException(status_code=409, detail="This run still has connection outbox deliveries awaiting dispatch")
+    for schedule in _automatic_schedules(user):
+        if run_id in schedule.get("connection_outbox_runs", {}):
+            raise HTTPException(status_code=409, detail="This run is still tracked by the durable connection outbox")
+        queued_runs = [
+            item.get("upstream_run_id")
+            for item in [*schedule.get("connection_queue", []), *schedule.get("connection_dead_letters", [])]
+        ]
+        if (run_id in queued_runs
+                or (schedule.get("last_connection") or {}).get("upstream_run_id") == run_id):
+            raise HTTPException(status_code=409, detail="This run is referenced by a connected queue, archive or latest lineage record")
+    for other_path in _record_files(HISTORY_DIR, "workflowrun_*.json"):
+        other = _read_record(other_path)
+        if (_record_is_owned(other, user)
+                and other.get("connection", {}).get("upstream_run_id") == run_id):
+            raise HTTPException(status_code=409, detail="This run is referenced by downstream run lineage")
     if run.get("status") not in {"completed", "failed", "blocked"}:
         raise HTTPException(status_code=409, detail="Started or interrupted runs cannot be deleted")
     bundle = OUTPUTS_DIR / f"{run_id}.branchpack"

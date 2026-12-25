@@ -140,9 +140,37 @@ service. Pauses, failures and interruptions require review before resuming.
   run, inspect history and delivery before retrying; retries can duplicate
   outputs or deliveries.
 - The operations overview summarizes due checks, checks due within seven days,
-  paused schedules and known warnings, with filters and links to schedule
-  details. Quality warnings from the latest scheduled run are included. It
-  does not count the files waiting in a folder.
+  paused schedules, known warnings, connected queue and dead-letter counts,
+  oldest backlog age, outbox dispatches awaiting recovery, and each schedule's
+  latest successful time and duration. It does not count files waiting in a
+  folder or guarantee that a run's output was reviewed.
+- A changed input format or column set pauses a schedule for **Review changed
+  input schema**. Review the old and new columns, formats and suggested main
+  column mappings; suggestions are not applied automatically. Explicitly
+  approve any additional columns and the mapping, then resume the schedule.
+  Approval is bound to the exact current input contents and expires after ten
+  minutes. If an input changes during review, start the review again. Saved join
+  keys cannot be remapped here; update and approve a workflow version instead.
+- Automatic schedules can be connected after the upstream schedule has a
+  successful run. Select a single CSV output, or one named CSV branch output,
+  and a downstream schedule. The connected output replaces the downstream
+  schedule's main input; saved join inputs remain as configured. Successful
+  An upstream run enters the encrypted, account-scoped outbox only after
+  workflow completion, blocking quality checks and any configured change
+  report pass. Optional delivery to a local folder is not a connection gate.
+  Outbox dispatch is retried during later schedule checks and is idempotent if
+  the downstream queue write succeeded before an interruption. The app verifies
+  stored output digests and avoids re-running a verified completed downstream
+  run after interruption. Run history records the upstream schedule, run,
+  selected output and digest as lineage.
+  Connections are cycle-checked and limited to one incoming connection per
+  downstream schedule. Folder, SQLite and large-file downstream schedules are
+  not supported. An output schema change pauses the downstream schedule for
+  explicit review. Failed queue items remain pending with attempt and error
+  details; after reviewing history, explicitly skip an item to archive it,
+  replay an archived item, or delete an archived record. Skipping does not
+  erase its run history or outputs. Disconnect only after pending and archived
+  items are cleared; remove either schedule only after disconnecting it.
 - An approved workflow with saved joins can be given a one-to-one financial
   match in a new draft version. It checks exact join keys and amounts after
   input cleaning, reporting missing or duplicate keys, invalid amounts and

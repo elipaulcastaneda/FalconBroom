@@ -68,7 +68,59 @@ def freshness_issues(inputs, now_timestamp, max_age_hours):
     return issues
 
 
-def next_changed(inputs, ledger, read_vault, *, allow_large_csv=False, resource_check=None, after_key=None):
+def read_candidate(inputs, key, read_other, *, allow_large_csv=False, resource_check=None):
+    """Read one explicitly identified folder set and recheck it did not change."""
+    try:
+        with ExitStack() as stack:
+            folders = {}
+            for index, item in enumerate(inputs):
+                if item["kind"] == "folder":
+                    stack.enter_context(workflow_delivery_windows.open_folder(item["path"], item["folder_identity"]))
+                    folders[index] = _entries(item["path"])
+            if 0 not in folders or key not in folders[0]:
+                raise workflow_schedule_files.ScheduleFileError("The scheduled input is no longer available for review.")
+            paths = {}
+            for index, entries in folders.items():
+                if key not in entries:
+                    raise workflow_schedule_files.ScheduleFileError(f"No matching input {index + 1} is available for review.")
+                paths[index] = entries[key]
+            contents, fingerprints = [], []
+            total = 0
+            for index, item in enumerate(inputs):
+                if index in paths:
+                    path, info = paths[index]
+                    if time.time_ns() - info.st_mtime_ns < SETTLE_SECONDS * 1_000_000_000:
+                        raise FolderWaiting(f"Waiting for {Path(path).name} to remain unchanged for at least 60 seconds.")
+                    data = workflow_schedule_files.read_input(path, allow_large_csv=allow_large_csv, resource_check=resource_check)
+                    after = os.stat(path, follow_symlinks=False)
+                    if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                        raise FolderWaiting(f"Waiting for {Path(path).name} to finish changing.")
+                    total += len(data)
+                    if total > MAX_SCAN_BYTES:
+                        raise workflow_schedule_files.ScheduleFileError("Folder scan exceeds the 200 MiB limit.")
+                elif item["kind"] == "local":
+                    data = workflow_schedule_files.read_input(item["path"], allow_large_csv=allow_large_csv, resource_check=resource_check)
+                else:
+                    data = read_other(item)
+                contents.append(data)
+                digest = hashlib.sha256()
+                if index in paths:
+                    digest.update(Path(paths[index][0]).name.casefold().encode("utf-8", "surrogatepass"))
+                    digest.update(b"\0")
+                digest.update(data)
+                fingerprints.append(digest.hexdigest())
+            signature = hashlib.sha256("\0".join(fingerprints).encode("ascii")).hexdigest()
+            return {"key": key, "signature": signature, "contents": contents,
+                    "names": [paths[index][0] if index in paths else item["path"]
+                              for index, item in enumerate(inputs)]}
+    except workflow_delivery_windows.DeliveryError as error:
+        raise workflow_schedule_files.ScheduleFileError(str(error)) from error
+    except OSError as error:
+        raise workflow_schedule_files.ScheduleFileError("Could not read the scheduled input for review.") from error
+
+
+def next_changed(inputs, ledger, read_vault, *, allow_large_csv=False, resource_check=None, after_key=None,
+                 preferred_key=None):
     """Return one changed matched set and its bytes, or None after a complete scan."""
     try:
         with ExitStack() as stack:
@@ -81,8 +133,11 @@ def next_changed(inputs, ledger, read_vault, *, allow_large_csv=False, resource_
             remaining = set(main)
             total = 0
             keys = sorted(main)
+            if preferred_key in main:
+                keys = [preferred_key] + [key for key in keys if key != preferred_key]
             if after_key is not None:
-                keys = [key for key in keys if key > after_key] + [key for key in keys if key <= after_key]
+                if preferred_key not in main:
+                    keys = [key for key in keys if key > after_key] + [key for key in keys if key <= after_key]
             waiting = None
             for key in keys:
                 paths = {}

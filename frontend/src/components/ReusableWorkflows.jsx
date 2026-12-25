@@ -1769,6 +1769,14 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <strong>{run.workflow_name}</strong> · {run.status === 'running' ? 'Started; completion not confirmed' : run.status}
           <div>Version {run.workflow_version} · Input: {run.input_name}</div>
           {run.automatic_schedule_id && <div>Automatic schedule: {run.automatic_schedule_id}</div>}
+          {run.connection && <div>
+            Connected from schedule {run.connection.upstream_schedule_id}, run {run.connection.upstream_run_id}
+            {run.connection.output_name ? `, output ${run.connection.output_name}` : ', single output'}.
+            {' '}Upstream digest: {run.connection.output_sha256}.
+          </div>}
+          {run.connection_gate && <div>Downstream success gate: {run.connection_gate.status}
+            {run.connection_gate.checks?.length ? ` · passed checks: ${run.connection_gate.checks.join(', ')}` : ''}
+          </div>}
           {run.automatic_input_names && <div>Scheduled input files: {run.automatic_input_names.join(', ')}</div>}
           {run.change_report && <div>Change report for {run.change_report.input}: {run.change_report.counts.added_rows} added, {run.change_report.counts.changed_rows} changed, {run.change_report.counts.removed_rows} removed, {run.change_report.counts.unchanged_rows} unchanged.</div>}
           <div>Started: {new Date(run.started_at).toLocaleString()}</div>
