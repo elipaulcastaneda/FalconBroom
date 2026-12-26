@@ -67,6 +67,15 @@ version. See [workflow testing](workflow-testing.md#4-test-a-saved-join).
    inspect its steps. Add supported edits, transformations, quality rules,
    saved joins or branches as a new draft version when needed. Review and
    explicitly approve a draft before a run. Older versions remain unchanged.
+   The workflow selector groups versions by family; select a family version
+   using its version and status badge. Archived versions are hidden unless
+   **Show archived versions** is selected. An approved version shows its
+   configuration above the editing options. A draft can be compared with
+   another available family version using **Compare this draft with another
+   version**. When you create a draft here, the selected base is remembered
+   for that session. Parent relationships are not stored, so after leaving
+   the session choose the base yourself; version numbers do not prove which
+   version was used.
 2. Under **2. Upload and match your data**, choose a file, upload it, select a
    worksheet if needed and check every mapping and join input. Suggestions
    require your acceptance.
@@ -79,6 +88,12 @@ version. See [workflow testing](workflow-testing.md#4-test-a-saved-join).
    `-` or `@` may be interpreted as formulas by spreadsheet software. XLSX
    formulas and metadata can also have effects or disclose information; review
    them before opening or sharing.
+
+The step indicator links to each phase, and the next-action bar stays visible
+while scrolling. Both are guidance, not confirmation that validation or
+processing succeeded. The review summary lists the input, mappings, joins,
+quality findings and output type before the detailed previews. Expand optional
+details when needed to review supported formats and limits.
 
 Optional synthetic test cases check versions without approving them, creating
 output files or adding run history. Reminders prompt a manual review; they do
@@ -95,6 +110,9 @@ roughly once per minute while the app is open, you are signed in, and online
 account verification succeeds. Missed occurrences are caught up once; a run
 already started may finish after sign-out. This is not a background Windows
 service. Pauses, failures and interruptions require review before resuming.
+The schedule form groups input, timing, optional processing and delivery
+settings. Schedule alerts link to related run history when available, or to
+the history section when the referenced run is not listed.
 
 - Select an uploaded vault input, an exact local file, a local folder or a
   SQLite table. Folder inputs are processed as whole-file snapshots;
@@ -139,11 +157,14 @@ service. Pauses, failures and interruptions require review before resuming.
   A failed report pauses delivery. After an interrupted folder
   run, inspect history and delivery before retrying; retries can duplicate
   outputs or deliveries.
-- The operations overview summarizes due checks, checks due within seven days,
+- The **Operations overview**, between **Workflow reminders** and **Automatic
+  workflow schedules**, summarizes due checks, upcoming checks within seven days,
   paused schedules, known warnings, connected queue and dead-letter counts,
   oldest backlog age, outbox dispatches awaiting recovery, and each schedule's
-  latest successful time and duration. It does not count files waiting in a
-  folder or guarantee that a run's output was reviewed.
+  latest successful time and duration. Use the section navigation or overview
+  filters to find schedules, then select **View schedule and actions** to manage
+  one. Upcoming checks exclude checks already due. The overview does not count
+  files waiting in a folder or guarantee that a run's output was reviewed.
 - A changed input format or column set pauses a schedule for **Review changed
   input schema**. Review the old and new columns, formats and suggested main
   column mappings; suggestions are not applied automatically. Explicitly

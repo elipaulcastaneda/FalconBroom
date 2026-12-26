@@ -78,6 +78,21 @@ The review expires after ten minutes; changing an input or its mappings also
 requires another review. The review tables show at most the first five rows,
 so inspect the actual output too.
 
+The workflow selector groups versions by family. Select a version and check
+its status badge; archived versions appear only when requested. The step
+indicator and **Next action** should follow selection, input matching, review,
+and a completed manual run. Use the step links and sticky next-action link to
+jump to the corresponding sections. These are guidance, not proof of success.
+In review, verify that the summary matches the selected input, mappings, joins,
+quality findings and output type before checking the detailed previews.
+
+After creating a derived draft, expand **Compare this draft with another
+version**. While the tab remains open, the selected base should be shown;
+expand a changed section to inspect both configurations. After reopening the
+tab, select the base yourself: parent relationships are not stored, and the
+previous version number is not necessarily the parent. Confirm a different
+family is not offered and that comparisons do not alter either version.
+
 ## 2. Test quality rules
 
 1. Select the **approved blank version** of `Orders test`. Expand **Inspect
@@ -142,6 +157,8 @@ restrictions; always review the result.
    `regions.csv` as **Second data file**, then click **Upload second file**.
 3. Set **Cleaned output join column** to `ID`, **Second file join column** to
    `ID`, and **Join type** to **Keep all cleaned rows (left)**.
+   The join summary should show both selected keys and identify the second
+   input as the right side. Right-side keys must be nonempty and unique.
 4. Click **Save joins as a new draft version**. Select the new version,
    inspect the saved join, and approve it.
 5. Upload and match `orders.csv` again. The saved join is enabled; upload
@@ -269,6 +286,9 @@ automatic runs with these inputs, mappings and delivery settings**, then click
 account verification available; checks occur roughly once a minute. Look for
 the schedule's **Last result** and its run in history. Try **Pause** and
 **Resume**, then **Remove automatic schedule** to stop future runs.
+Check that the schedule form groups inputs, timing, optional processing and
+delivery, and that schedule issues link to the related history item when it
+is present. Missing history records link to the history section instead.
 
 Automatic schedules use only joins saved in the selected approved version, not
 unsaved manual joins. Missing files, schema changes, blocking rules and errors
@@ -449,9 +469,14 @@ schedule before delivery. The report compares cell text values, not workbook
 formatting or metadata, and does not support formula cells in the selected
 output sheet. The baseline advances when the report succeeds, even if later
 delivery fails. Removing an entire input file does not create a deletion
-report. The operations overview summarizes checks and warnings, not the
-number of files waiting in folders. Use its filters to see due checks,
-upcoming checks within seven days, or schedules needing attention. A completed
+report. The **Operations overview** sits between **Workflow reminders** and
+**Automatic workflow schedules**, and is also reachable from section navigation.
+Check its summary metrics and filter by due checks, upcoming checks within
+seven days, or schedules needing attention; upcoming excludes checks already due.
+Use **View schedule and actions** to jump to the matching schedule. With no
+schedules it shows an empty state; loading and load errors are identified
+separately. The overview summarizes checks and warnings, not the number of files
+waiting in folders. A completed
 scheduled run with a warning-level quality finding appears in the attention
 view; open the schedule and run history to inspect it.
 

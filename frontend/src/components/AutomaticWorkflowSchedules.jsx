@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { BACKEND } from '../config'
 import { workflowOperations } from '../workflowOperations.mjs'
+import { workflowHistoryTarget } from '../workflowPresentation.mjs'
 
 function validatePassphrase(password, confirmation) {
   if (Array.from(password).length < 20 || new TextEncoder().encode(password).length > 1024) throw new Error('Use a passphrase of at least 20 characters and at most 1024 UTF-8 bytes.')
@@ -230,8 +231,10 @@ function SchemaApproval({ schedule, request, jsonRequest, onSchedulesChanged }) 
   </section>
 }
 
-export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases }) {
+export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases, history }) {
   const [schedules, setSchedules] = useState([])
+  const [schedulesLoaded, setSchedulesLoaded] = useState(false)
+  const [scheduleLoadError, setScheduleLoadError] = useState('')
   const [inputs, setInputs] = useState([])
   const [firstDue, setFirstDue] = useState('')
   const [interval, setIntervalDays] = useState('7')
@@ -294,9 +297,20 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
 
   useEffect(() => {
     let active = true
+    setSchedulesLoaded(false)
+    setScheduleLoadError('')
     jsonRequest(request, endpoint).then(result => {
-      if (active) setSchedules(result.schedules)
-    }).catch(err => { if (active) setError(err.message) })
+      if (active) {
+        setSchedules(result.schedules)
+        setSchedulesLoaded(true)
+      }
+    }).catch(err => {
+      if (active) {
+        const message = err?.message || String(err)
+        setScheduleLoadError(message)
+        setError(message)
+      }
+    })
     return () => { active = false }
   }, [request, jsonRequest, endpoint, revision])
 
@@ -561,32 +575,60 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     }
   }
 
-  return <section className="card" id="workflow-automatic">
+  return <>
+    <section className="card workflow-operations" id="workflow-operations" aria-labelledby="workflow-operations-heading">
+      <h2 id="workflow-operations-heading">Operations overview</h2>
+      <p>Review automatic schedule status, upcoming checks and connected-workflow backlogs. <a href="#workflow-automatic">Manage automatic schedules</a>.</p>
+      {scheduleLoadError ? <p role="alert">Could not load automatic schedules: {scheduleLoadError}</p>
+        : !schedulesLoaded ? <p role="status">Loading automatic schedules…</p>
+          : !schedules.length ? <p>No automatic schedules yet.</p> : <>
+        <dl className="workflow-operations-metrics">
+          <div><dt>Due now</dt><dd>{overview.due}</dd></div>
+          <div><dt>Upcoming within 7 days</dt><dd>{overview.upcoming}</dd></div>
+          <div><dt>Paused schedules</dt><dd>{overview.paused}</dd></div>
+          <div><dt>Need attention</dt><dd>{overview.attention}</dd></div>
+          <div><dt>Connected inputs queued</dt><dd>{overview.pending}</dd></div>
+          <div><dt>Dead-letter items archived</dt><dd>{overview.deadLetters}</dd></div>
+          <div><dt>Outbox items awaiting dispatch</dt><dd>{overview.outboxPending}</dd></div>
+          <div><dt>Schedules with a successful run</dt><dd>{overview.successful}</dd></div>
+        </dl>
+        <p>Longest connected backlog age: {overview.entries.some(item => item.oldestBacklogAgeSeconds != null)
+          ? `${Math.floor(overview.longestBacklogAgeSeconds / 3600)}h ${Math.floor((overview.longestBacklogAgeSeconds % 3600) / 60)}m`
+          : 'none recorded'}. Due dates show scheduled checks, not a count of waiting files; warnings do not guarantee completeness.</p>
+        <label>Show schedules <select value={overviewFilter} onChange={event => setOverviewFilter(event.target.value)}>
+          <option value="all">All schedules</option><option value="attention">Attention and warnings</option>
+          <option value="due">Due now</option><option value="upcoming">Upcoming within 7 days</option>
+        </select></label>
+        {visibleSchedules.length
+          ? <ul className="workflow-operations-list">{visibleSchedules.map(({ schedule: item, overdue, attention, pending, deadLetters, outboxPending, oldestBacklogAgeSeconds }) => <li key={item.id}>
+            <div className="workflow-operations-heading">
+              <strong>{item.workflow_name} · version {item.workflow_version}</strong>
+              <span className="workflow-status">{item.state}</span>
+              {attention && <span className="workflow-status workflow-status-draft">Needs attention</span>}
+            </div>
+            <p><strong>{item.state === 'active' ? (overdue ? 'Due since' : 'Next check') : 'Scheduled time'}:</strong> {new Date(item.next_due).toLocaleString()}</p>
+            {(pending > 0 || deadLetters > 0 || outboxPending > 0) && <p><strong>Connected work:</strong>
+              {pending > 0 && ` ${pending} queued${oldestBacklogAgeSeconds != null ? ` (oldest ${Math.floor(oldestBacklogAgeSeconds / 3600)}h ${Math.floor((oldestBacklogAgeSeconds % 3600) / 60)}m)` : ''}.`}
+              {deadLetters > 0 && ` ${deadLetters} dead-letter item(s) archived for review.`}
+              {outboxPending > 0 && ` ${outboxPending} outbox item(s) awaiting dispatch.`}
+            </p>}
+            {Boolean(item.folder_pending || item.freshness_alert || item.last_relationship_warning || item.last_result?.quality_warnings) && <p><strong>Review:</strong>
+              {item.folder_pending && ' Input needs review.'}
+              {item.freshness_alert && ' Freshness warning.'}
+              {item.last_relationship_warning && ' Relationship warning.'}
+              {item.last_result?.quality_warnings > 0 && ` ${item.last_result.quality_warnings} quality warning(s).`}
+            </p>}
+            {item.last_result && <p><strong>Last result:</strong> {item.last_result.status} at {new Date(item.last_result.at).toLocaleString()}{item.last_result.message ? ` — ${item.last_result.message}` : ''}</p>}
+            {item.last_success_at && <p><strong>Last success:</strong> {new Date(item.last_success_at).toLocaleString()}{item.last_duration_seconds != null ? ` (${item.last_duration_seconds}s)` : ''}</p>}
+            <a href={`#automatic-schedule-${item.id}`} aria-label={`View schedule and actions for ${item.workflow_name}, version ${item.workflow_version}`}>View schedule and actions</a>
+          </li>)}</ul> : <p>No schedules match this view.</p>}
+      </>}
+    </section>
+    <section className="card" id="workflow-automatic">
     <h2>Automatic workflow schedules</h2>
     <p>Optional: an approved version runs only while this desktop app is open, you are signed in and online account verification succeeds. Missed times run once when available. A run already started may finish after sign-out. The saved version and selected column mappings do not change automatically.</p>
     <p>Exact files are read at their selected paths. Folder inputs are scanned only at scheduled checks; originals are never changed. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.</p>
     <p>Connected runs are queued only after workflow completion, blocking quality checks and any configured change report pass. Optional delivery to a folder is not a connection success gate. Failed queued inputs remain reviewable; skipping archives them, and replay requires an explicit action.</p>
-    {schedules.length > 0 && <div>
-      <h3>Operations overview</h3>
-      <p>{overview.due} due · {overview.upcoming} due within 7 days · {overview.paused} paused · {overview.attention} need attention · {overview.pending} queued · {overview.deadLetters} archived · {overview.outboxPending} awaiting dispatch</p>
-      <p>Longest connected backlog age: {overview.longestBacklogAgeSeconds ? `${Math.floor(overview.longestBacklogAgeSeconds / 3600)}h ${Math.floor((overview.longestBacklogAgeSeconds % 3600) / 60)}m` : 'none'} · {overview.successful} schedule(s) with a successful run. Due dates show scheduled checks, not a count of waiting files; warnings do not guarantee completeness.</p>
-      <label>Show <select value={overviewFilter} onChange={event => setOverviewFilter(event.target.value)}>
-        <option value="all">All schedules</option><option value="attention">Attention and warnings</option>
-        <option value="due">Due now</option><option value="upcoming">Due within 7 days</option>
-      </select></label>
-      {visibleSchedules.length
-        ? <ul>{visibleSchedules.map(({ schedule: item, overdue, pending, deadLetters, outboxPending, oldestBacklogAgeSeconds }) => <li key={item.id}>
-          <a href={`#automatic-schedule-${item.id}`}>{item.workflow_name} · version {item.workflow_version}</a>
-          {' — '}{item.state}; {item.state === 'active' ? (overdue ? 'due since' : 'next check') : 'scheduled time'} {new Date(item.next_due).toLocaleString()}
-          {pending ? `; ${pending} queued${oldestBacklogAgeSeconds != null ? `, oldest ${Math.floor(oldestBacklogAgeSeconds / 3600)}h ${Math.floor((oldestBacklogAgeSeconds % 3600) / 60)}m` : ''}` : ''}
-          {deadLetters ? `; ${deadLetters} archived for review` : ''}{outboxPending ? `; ${outboxPending} outbox item(s) awaiting dispatch` : ''}
-          {item.folder_pending ? '; input needs review' : ''}{item.freshness_alert ? '; freshness warning' : ''}{item.last_relationship_warning ? '; relationship warning' : ''}
-          {item.last_result?.quality_warnings ? `; ${item.last_result.quality_warnings} quality warning(s)` : ''}
-          {item.last_result ? `; last: ${item.last_result.status} at ${new Date(item.last_result.at).toLocaleString()}` : ''}
-          {item.last_success_at ? `; last success ${new Date(item.last_success_at).toLocaleString()}${item.last_duration_seconds != null ? ` (${item.last_duration_seconds}s)` : ''}` : ''}
-          {item.last_result?.message ? ` — ${item.last_result.message}` : ''}
-        </li>)}</ul> : <p>No schedules match this view.</p>}
-    </div>}
     {schedules.length > 1 && <fieldset>
       <legend>Connect automatic workflows</legend>
       <p>After workflow and configured change-report gates pass, a verified CSV output is queued for the downstream schedule's main input. The encrypted outbox retries dispatch after restart. Each connection is account-scoped, cycle-checked and runs automatically while the app is available. Folder, SQLite and large-file downstream schedules are not supported. The upstream schedule must have a successful run before connecting.</p>
@@ -620,6 +662,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       <button disabled={busy || !connectionUpstream || !connectionDownstream
         || (schedules.find(item => item.id === connectionUpstream)?.connection_outputs?.length > 0 && !connectionOutput)}
         onClick={connectSchedules}>Connect workflows</button>
+      {!busy && (!connectionUpstream || !connectionDownstream
+        || (schedules.find(item => item.id === connectionUpstream)?.connection_outputs?.length > 0 && !connectionOutput))
+        && <p className="workflow-guidance">Choose both schedules and, if requested, an upstream named output.</p>}
       {schedules.filter(item => item.connections?.length || item.connection_from).map(item => <div key={item.id}>
         {item.connections?.map(connection => <p key={connection.id}>
           {item.workflow_name} → {schedules.find(target => target.id === connection.downstream_schedule_id)?.workflow_name || connection.downstream_schedule_id}
@@ -633,6 +678,8 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     {workflow?.status === 'approved' ? <div>
       <p>Configure {workflow.name}, version {workflow.version}. Column mappings use the choices above; other columns must match by name.</p>
       <p>Only joins saved in this approved version are included; unsaved manual joins are not scheduled.</p>
+      <fieldset className="workflow-schedule-group">
+      <legend>1. Inputs</legend>
       {Array.from({ length: templates.length + 1 }, (_, index) => {
         const selected = inputs[index] || {}
         const kind = selected.kind || 'vault'
@@ -668,6 +715,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         </fieldset>
       })}
       <p>Folder joins require a main input folder. Matching uses the same filename without extension, ignoring case. Existing files are included; new or changed matched sets run separately. Files modified within 60 seconds wait; this cannot guarantee another application has finished writing. Missing or ambiguous matches pause the schedule. Subfolders are not scanned.</p>
+      </fieldset>
+      <fieldset className="workflow-schedule-group">
+      <legend>2. Timing</legend>
       <label>Schedule type <select value={scheduleMode} disabled={busy} onChange={event => setScheduleMode(event.target.value)}>
         <option value="interval">Fixed interval</option><option value="calendar">Calendar schedule</option>
       </select></label>
@@ -696,6 +746,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           <li key={value}>{value.replace('T', ' ')} ({calendarZone.trim()})</li>
         )}</ul>}
       </fieldset>}
+      </fieldset>
+      <fieldset className="workflow-schedule-group">
+      <legend>3. Optional processing and warnings</legend>
       <label><input type="checkbox" checked={allowExtra} disabled={busy} onChange={event => { setAllowExtra(event.target.checked); setConfirm(false) }} /> Allow additional input columns to appear in the output</label>
       <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow large scheduled CSV/TSV inputs up to 100 MiB</label>
       {largeCsvInputs && <p>One local file or folder only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. Output remains limited to 20 MiB; inputs are limited to 100,000 rows, 200 columns, one million cells and 1 MiB of CSV headers. Memory requirements increase with input size; the worker is limited to 256 MiB and the vault needs 512 MiB of free space. Input is plaintext in memory and local pipes; the worker is not a security sandbox. Other formats retain their existing limits.</p>}
@@ -708,6 +761,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         <input type="number" min="1" max="8760" step="1" value={freshnessHours} disabled={busy} onChange={event => setFreshnessHours(event.target.value)} />
       </label>
       <p>Checks local file modification times and, for each folder, its newest supported file; empty or unavailable folders also alert. Vault inputs are not monitored. Checks happen only while this app is open and signed in; timestamps do not prove data completeness.</p>
+      </fieldset>
+      <fieldset className="workflow-schedule-group">
+      <legend>4. Optional delivery</legend>
       <label><input type="checkbox" checked={delivery} disabled={busy} onChange={event => { setDelivery(event.target.checked); setConfirm(false) }} /> Also save a copy to a local folder</label>
       {delivery && <div>
         {workflow.branch_graph && <fieldset>
@@ -750,13 +806,23 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         }}>Choose delivery folder</button> {folder}
         {folderIdentity && <p>Volume: {folderIdentity.volume}; folder ID: {folderIdentity.file_id}. Verify these details before authorizing.</p>}
       </div>}
+      </fieldset>
       <label><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirm(event.target.checked ? confirmationContext : false)} /> I authorize automatic runs with these inputs, mappings and delivery settings.</label>
-      <button disabled={busy || !confirmed} onClick={save}>Save automatic schedule</button>
+      <button disabled={busy || !confirmed} aria-describedby={busy || !confirmed ? 'workflow-schedule-save-help' : undefined} onClick={save}>Save automatic schedule</button>
+      {(busy || !confirmed) && <p className="workflow-guidance" id="workflow-schedule-save-help">{busy ? 'An action is in progress.' : 'Review the settings and confirm authorization before saving.'}</p>}
     </div> : <p>Select an approved workflow version above to create a schedule.</p>}
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
-    {!schedules.length && <p>No automatic schedules.</p>}
-    {schedules.map(schedule => <div className="history-item" id={`automatic-schedule-${schedule.id}`} key={schedule.id}>
+    {schedulesLoaded && !schedules.length && <p>No automatic schedules.</p>}
+    {schedules.map(schedule => {
+      const needsReview = schedule.state === 'paused' || schedule.folder_pending || schedule.connection_inflight
+        || schedule.connection_backlog?.outbox_pending || schedule.connection_pending?.length
+        || schedule.connection_dead_letters?.length || schedule.last_result?.quality_warnings
+        || schedule.last_relationship_warning || schedule.freshness_alert
+        || ['failed', 'blocked', 'interrupted', 'delivery_failed', 'change_report_failed', 'passphrase_required', 'folder_reauthorization_required', 'relationship_warning', 'schema_review_required', 'connection_queue_full'].includes(schedule.last_result?.status)
+      const historyLink = workflowHistoryTarget(history, schedule.folder_pending?.run_id
+        || schedule.connection_inflight?.downstream_run_id || schedule.last_result?.run_id || schedule.last_relationship_warning?.run_id)
+      return <div className="history-item" id={`automatic-schedule-${schedule.id}`} key={schedule.id}>
       <div>
         <strong>{schedule.workflow_name}</strong> · version {schedule.workflow_version} · {schedule.state}
         <div>Schedule ID: {schedule.id}</div>
@@ -799,7 +865,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         </div>}
         {schedule.connection_inflight && <div role="alert">Connected run {schedule.connection_inflight.downstream_run_id || 'before run creation'} needs review before retrying.</div>}
         {schedule.last_connection && <div>Latest lineage: upstream schedule {schedule.last_connection.upstream_schedule_id}, run {schedule.last_connection.upstream_run_id}, output {schedule.last_connection.output_name || 'single output'}.</div>}
-        {schedule.last_result?.status === 'schema_review_required' && <SchemaApproval schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} />}
+        {schedule.last_result?.status === 'schema_review_required' && <div id={`schema-review-${schedule.id}`}><SchemaApproval schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} /></div>}
         {schedule.freshness_hours && <div>Freshness threshold: {schedule.freshness_hours} hours (local inputs only).</div>}
         {schedule.large_csv_inputs && <div>Large CSV/TSV mode: input up to 100 MiB; output up to 20 MiB.</div>}
         {schedule.incremental_key && <div>Change report key: {schedule.incremental_key}</div>}
@@ -845,6 +911,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           Last result: {schedule.last_result.status}{schedule.last_result.message ? ` — ${schedule.last_result.message}` : ''}{schedule.last_result.input_name ? `; input ${schedule.last_result.input_name}` : ''}{schedule.last_result.run_id ? ` (${schedule.last_result.run_id})` : ''}{schedule.last_result.delivery_path ? `; saved to ${schedule.last_result.delivery_path}` : ''}
         </div>}
         {schedule.last_result?.quality_warnings > 0 && <div role="alert">{schedule.last_result.quality_warnings} quality warning(s); inspect the run history for details.</div>}
+        {needsReview && <p><a href={historyLink.href}>{historyLink.label}</a>
+          {schedule.last_result?.status === 'schema_review_required' && <> · <a href={`#schema-review-${schedule.id}`}>Go to schema review</a></>}
+        </p>}
         {schedule.last_result?.change_report && <div>
           Latest change report for {schedule.last_result.change_report.input}: {schedule.last_result.change_report.counts.added_rows} added, {schedule.last_result.change_report.counts.changed_rows} changed, {schedule.last_result.change_report.counts.removed_rows} removed, {schedule.last_result.change_report.counts.unchanged_rows} unchanged.
         </div>}
@@ -862,7 +931,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.state === 'paused' && schedule.output_folder && <button disabled={busy} onClick={() => reauthorizeFolder(schedule)}>Choose and authorize delivery folder</button>}
         {schedule.state === 'paused' && <button disabled={busy} onClick={() => change(schedule, 'skip')}>Skip due occurrence</button>}
         <button disabled={busy || schedule.state === 'running' || schedule.connection_dead_letters?.length > 0} onClick={() => change(schedule, 'remove')}>Remove automatic schedule</button>
+        {!busy && (schedule.state === 'running' || schedule.connection_dead_letters?.length > 0) && <p className="workflow-guidance">
+          {schedule.state === 'running' ? 'Wait for the current run to finish before removing this schedule.' : 'Resolve the archived connected inputs before removing this schedule.'}
+        </p>}
       </div>
-    </div>)}
+    </div>})}
   </section>
+  </>
 }

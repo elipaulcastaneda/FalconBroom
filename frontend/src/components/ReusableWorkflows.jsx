@@ -6,6 +6,7 @@ import AutomaticWorkflowSchedules from './AutomaticWorkflowSchedules'
 import BranchGraphEditor from './BranchGraphEditor'
 import WorkflowEvidence from './WorkflowEvidence'
 import FinancialMatchCounts from './FinancialMatchCounts'
+import { compareWorkflowConfiguration, groupWorkflowVersions, workflowRunProgress } from '../workflowPresentation.mjs'
 
 async function jsonRequest(request, url, options) {
   const response = await request(url, options)
@@ -43,6 +44,114 @@ function describeRule(rule) {
     case 'min_rows': return `${tag}: at least ${rule.value} output rows`
     default: return `${tag}: at most ${rule.value} output rows`
   }
+}
+
+function ApprovedWorkflowSummary({ workflow }) {
+  const joins = [workflow.join_template, ...(workflow.additional_join_templates || [])].filter(Boolean)
+  const sheetRules = workflow.sheet_quality_rules || []
+  const outputRules = (workflow.branch_graph?.outputs || []).flatMap(output =>
+    (output.rules || []).map(rule => ({ ...rule, output_name: output.name })))
+  const rules = [
+    ...(workflow.quality_rules || []).map(rule => ({ ...rule, target: 'Main output' })),
+    ...sheetRules.flatMap(sheet => sheet.rules.map(rule => ({ ...rule, target: `Worksheet ${sheet.sheet_name}` }))),
+    ...outputRules.map(rule => ({ ...rule, target: `Output ${rule.output_name}` })),
+  ]
+  const graphNodes = workflow.branch_graph?.nodes || []
+  const hasSteps = workflow.steps.length || workflow.post_steps?.length
+    || workflow.sheet_steps?.length || graphNodes.length
+
+  return <section className="workflow-approved-summary" aria-label="Approved workflow details">
+    <div className="workflow-approved-summary-heading">
+      <h3>Approved workflow details</h3>
+      <p>Version {workflow.version} is approved. This is the configuration used when you run this version.</p>
+    </div>
+    <div className="workflow-approved-summary-grid">
+      <div>
+        <h4>Main input</h4>
+        {workflow.sheet_name && <p>Workbook worksheet: {workflow.sheet_name}</p>}
+        <p>Required columns: {workflow.expected_columns.join(', ') || 'None'}</p>
+      </div>
+      <div>
+        <h4>Processing</h4>
+        {!hasSteps && <p>No cleaning or transformation steps; input values pass through.</p>}
+        {workflow.steps.length > 0 && <div><strong>Main input steps</strong><ol>
+          {workflow.steps.map((step, index) => <li key={`main-${index}`}>{describeStep(step)}</li>)}
+        </ol></div>}
+        {(workflow.post_steps || []).length > 0 && <div><strong>After saved joins</strong><ol>
+          {workflow.post_steps.map((step, index) => <li key={`post-${index}`}>{describeStep(step)}</li>)}
+        </ol></div>}
+        {(workflow.sheet_steps || []).map(sheet => <div key={sheet.sheet_name}>
+          <strong>Worksheet {sheet.sheet_name}</strong><ol>
+            {sheet.steps.map((step, index) => <li key={index}>{describeStep(step)}</li>)}
+          </ol>
+        </div>)}
+        {graphNodes.length > 0 && <div><strong>Branch workflow nodes</strong><ol>
+          {graphNodes.map((node, index) => <li key={node.id || index}>
+            {node.type === 'join'
+              ? `${node.id}: join ${node.left_key} to ${node.right_key} (${node.join_type})`
+              : `${node.id}: ${describeStep(node.step)}`}
+          </li>)}
+        </ol></div>}
+      </div>
+      <div>
+        <h4>Saved joins</h4>
+        {joins.length === 0
+          ? <p>No saved joins.</p>
+          : <ol>{joins.map((join, index) => <li key={index}>
+            {join.left_key} to {join.right_key} ({join.join_type}); required second-input columns: {(join.expected_columns || []).join(', ')}.
+            {join.input_workflow && ` Input cleaning: ${join.input_workflow.name}, version ${join.input_workflow.version}.`}
+          </li>)}</ol>}
+      </div>
+      <div>
+        <h4>Quality checks</h4>
+        {rules.length === 0 && !(workflow.financial_matches || []).length
+          ? <p>No quality or financial checks configured.</p>
+          : <ul>
+            {rules.map((rule, index) => <li key={`rule-${index}`}>{rule.target}: {describeRule(rule)}</li>)}
+            {(workflow.financial_matches || []).map((match, index) => <li key={`match-${index}`}>
+              Join {match.stage}: {match.rule.left_amount} against {match.rule.right_amount}; tolerance {match.rule.tolerance}; {match.rule.severity}.
+            </li>)}
+          </ul>}
+      </div>
+      <div>
+        <h4>Outputs</h4>
+        {workflow.branch_graph?.outputs?.length
+          ? <ul>{workflow.branch_graph.outputs.map(output => <li key={output.name}>{output.name} from stage {output.node} (CSV)</li>)}</ul>
+          : <p>Main workflow result.</p>}
+      </div>
+    </div>
+  </section>
+}
+
+function DraftVersionComparison({ workflow, versions, sessionBaseId }) {
+  const [baseId, setBaseId] = useState(versions.some(item => item.id === sessionBaseId) ? sessionBaseId : '')
+  const base = versions.find(item => item.id === baseId)
+  const sessionBaseAvailable = versions.some(item => item.id === sessionBaseId)
+  const changes = base ? compareWorkflowConfiguration(base, workflow).filter(item => item.changed) : []
+  return <details className="workflow-details">
+    <summary>Compare this draft with another version</summary>
+    <p>{sessionBaseAvailable
+      ? 'The base selected when creating this draft is shown for this session. Parent relationships are not stored.'
+      : 'The parent version is not recorded. Select the version you used as the base; version numbers alone do not establish ancestry.'} This comparison is read-only.</p>
+    {versions.length === 0 ? <p>No other versions in this workflow family are available.</p> : <>
+      <label>Compare with <select value={baseId} onChange={event => setBaseId(event.target.value)}>
+        <option value="">Select a version</option>
+        {versions.map(item => <option key={item.id} value={item.id}>{item.name} · version {item.version} ({item.status})</option>)}
+      </select></label>
+      {base && (changes.length === 0
+        ? <p>No configuration differences found.</p>
+        : <div>
+          <p>Changed sections: {changes.map(change => change.label).join(', ')}.</p>
+          {changes.map(change => <details key={change.label}>
+            <summary>{change.label}</summary>
+            <div className="workflow-comparison-grid">
+              <div><strong>Selected version {base.version}</strong><pre>{JSON.stringify(change.before, null, 2)}</pre></div>
+              <div><strong>Draft version {workflow.version}</strong><pre>{JSON.stringify(change.after, null, 2)}</pre></div>
+            </div>
+          </details>)}
+        </div>)}
+    </>}
+  </details>
 }
 
 function QualityFindings({ findings }) {
@@ -259,6 +368,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const [deliveryStatus, setDeliveryStatus] = useState('')
   const [cleanupCandidates, setCleanupCandidates] = useState(null)
   const [graphText, setGraphText] = useState('')
+  const [completedRunContext, setCompletedRunContext] = useState('')
+  const [draftBases, setDraftBases] = useState({})
 
   const currentProfileContext = JSON.stringify([selected, uploadedPath, sheetName, mapping, baselinePath, baselineSheet, inputCompareKey])
 
@@ -454,6 +565,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -477,6 +589,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ graph }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -505,6 +618,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         } }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -565,6 +679,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   async function prepare() {
     setError('')
     setReview(null)
+    setCompletedRunContext('')
     setBusy(true)
     try {
       const result = await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(selected)}/review`, {
@@ -693,6 +808,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -714,6 +830,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step, stage }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -780,6 +897,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         body: JSON.stringify(structuralSheet ? { step, source_path: uploadedPath, sheet_name: structuralSheet } : { step }),
       })
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.workflow.id]: selected }))
       setSelected(saved.workflow.id)
       applyJoinTemplate(saved.workflow)
       setReview(null)
@@ -798,7 +916,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
     setError('')
     setBusy(true)
     try {
-      await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(selected)}/run`, {
+      const result = await jsonRequest(request, `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(selected)}/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ review_token: review.review_token, confirm: true, accept_quality_failures: acceptFailures }),
@@ -806,6 +924,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       setReview(null)
       setAcceptFailures(false)
       await refresh()
+      if (result.run?.status === 'completed') setCompletedRunContext(runContext)
     } catch (err) {
       setError(err.message)
       try { await refresh() } catch (refreshError) {
@@ -822,6 +941,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
     try {
       const saved = await onSaveVersion(workflow)
       await refresh()
+      setDraftBases(current => ({ ...current, [saved.id]: selected }))
       setSelected(saved.id)
       applyJoinTemplate(saved)
       setReview(null)
@@ -1106,12 +1226,61 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
   const joinsReady = joinPath && leftKey && rightKey && (joinInputWorkflow || joinColumns.includes(rightKey)) &&
     additionalJoins.every(stage => stage.path && stage.leftKey && stage.rightKey && (stage.inputWorkflow || stage.columns.includes(stage.rightKey)))
   const pendingInputWorkflows = !joinsLocked && (joinInputWorkflow || additionalJoins.some(stage => stage.inputWorkflow))
+  const runContext = JSON.stringify([selected, uploadedPath, sheetName, mapping, joinEnabled, joinPath, joinSheet, leftKey, rightKey, joinType, additionalJoins, editJoins, joinInputWorkflow])
+  const progress = workflowRunProgress({
+    workflow, fileChosen: Boolean(file), uploaded: Boolean(uploadedPath), columnsLoaded: inputColumns.length > 0,
+    mappingComplete: Boolean(workflow) && workflow.expected_columns.every(column => Boolean(mapping[column])),
+    joinsReady: !joinEnabled || Boolean(joinsReady), editingJoins: editJoins,
+    pendingInputWorkflows: Boolean(pendingInputWorkflows), review, acceptFailures,
+    completed: Boolean(completedRunContext) && completedRunContext === runContext,
+  })
+  const groups = groupWorkflowVersions(workflows, showArchived)
+  const currentGroup = groups.find(group => group.versions.some(item => item.id === selected))
+  const comparisonVersions = workflow?.status === 'draft' && workflow.family_id
+    ? workflows.filter(item => item.family_id === workflow.family_id && item.id !== workflow.id)
+      .sort((a, b) => b.version - a.version)
+    : []
+  const stepLabels = ['Choose a workflow', 'Upload and match', 'Review and run', 'Find your output']
+  const stepTargets = ['workflow-choose', 'workflow-upload', 'workflow-review', 'workflow-history']
+  const uploadHelp = busy ? 'An action is in progress.' : !selected || workflow?.status !== 'approved'
+    ? 'Select an approved workflow version first.' : !file ? 'Choose a data file first.' : ''
+  const validationHelp = busy ? 'An action is in progress.' : editJoins
+    ? 'Save or cancel join edits before validating.'
+    : workflow?.expected_columns.some(column => !mapping[column])
+      ? 'Match every required workflow column before validation.'
+      : joinEnabled && !joinsReady ? 'Upload and configure each join input before validation.'
+        : joinEnabled && pendingInputWorkflows ? 'Save and approve the join version to use the chosen input cleaning.' : ''
+  function chooseWorkflow(id) {
+    if (id === selected) return
+    setSelected(id)
+    applyJoinTemplate(workflows.find(item => item.id === id))
+    setReview(null)
+    setUploadedPath('')
+    setSheets([])
+    setSheetName('')
+    setStructuralSheet('')
+    setBaselinePath('')
+    setBaselineFile(null)
+    setBaselineSheets([])
+    setBaselineSheet('')
+    setInputProfile(null)
+    setInputColumns([])
+    setScheduleHint('')
+    setApproveChecked(false)
+    setArchiveChecked(false)
+    setDeleteChecked(false)
+    setCompletedRunContext('')
+  }
   return <div className="tab-stack tab-panel workflow-page">
+    <div className="workflow-next-action" role="status"><strong>Next action:</strong> {progress.action}
+      {' '}<a href={`#${stepTargets[progress.step - 1]}`}>Go to current step</a>
+    </div>
     <nav className="workflow-nav" aria-label="Workflow sections">
       <a href="#workflow-run">Run</a>
       <a href="#workflow-review">Review</a>
       <a href="#workflow-history">History &amp; export</a>
       <a href="#workflow-reminders">Reminders</a>
+      <a href="#workflow-operations">Operations overview</a>
       <a href="#workflow-automatic">Automatic schedules</a>
     </nav>
     <section className="card workflow-run" id="workflow-run">
@@ -1121,17 +1290,17 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         <p>Choose an approved workflow, upload and match your file, then review the results before running.</p>
       </div>
       <ol className="workflow-steps" aria-label="Steps to run a workflow">
-        <li><span>1</span> Choose a workflow</li>
-        <li><span>2</span> Upload and match</li>
-        <li><span>3</span> Review and run</li>
-        <li><span>4</span> Find your output</li>
+        {stepLabels.map((label, index) => <li key={label} className={progress.step === index + 1 ? 'is-current' : ''}
+          aria-current={progress.step === index + 1 ? 'step' : undefined}>
+          <a href={`#${stepTargets[index]}`}><span>{index + 1}</span> <div>{label}{progress.step === index + 1 && <small>Current step</small>}</div></a>
+        </li>)}
       </ol>
       <details className="workflow-details">
         <summary>Supported files and workbook limitations</summary>
         <p>Beta: use synthetic or non-sensitive data. CSV, TSV, flat JSON and supported Parquet inputs use text values and produce CSV output. XLSX supports selected sheets with typed cells, plain shared strings and ordinary formulas; rich text, special formulas and advanced features are rejected. Structural edits affect the selected sheet and reject frozen panes and custom column formatting when columns move. References across sheets are updated only for a supported subset; unsafe formulas or references to deleted cells are rejected.</p>
         <p>XLSX output retains workbook metadata; review it before sharing.</p>
       </details>
-      <h3>1. Choose a workflow</h3>
+      <h3 id="workflow-choose" tabIndex={-1}>1. Choose a workflow</h3>
       <label><input type="checkbox" checked={showArchived} disabled={busy} onChange={event => {
         const show = event.target.checked
         setShowArchived(show)
@@ -1143,29 +1312,21 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         }
       }} /> Show archived versions</label>
       <label htmlFor="reusable-workflow">Workflow</label>
-      <select id="reusable-workflow" value={selected} disabled={busy} onChange={event => {
-        setSelected(event.target.value)
-        applyJoinTemplate(workflows.find(item => item.id === event.target.value))
-        setReview(null)
-        setUploadedPath('')
-        setSheets([])
-        setSheetName('')
-        setStructuralSheet('')
-        setBaselinePath('')
-        setBaselineFile(null)
-        setBaselineSheets([])
-        setBaselineSheet('')
-        setInputProfile(null)
-        setInputColumns([])
-        setScheduleHint('')
-        setApproveChecked(false)
-        setArchiveChecked(false)
-        setDeleteChecked(false)
-      }}>
+      <select id="reusable-workflow" value={selected} disabled={busy} onChange={event => chooseWorkflow(event.target.value)}>
         <option value="">Select a workflow</option>
-        {workflows.filter(item => showArchived || item.status !== 'archived').map(item => <option key={item.id} value={item.id}>{item.name} (version {item.version}, {item.status})</option>)}
+        {groups.map(group => <optgroup key={group.id} label={group.name}>
+          {group.versions.map(item => <option key={item.id} value={item.id}>{item.name} (version {item.version}, {item.status})</option>)}
+        </optgroup>)}
       </select>
       {!workflows.length && <p>No workflows yet. In Source, save a blank workflow from an uploaded file or save a supported recipe as a workflow.</p>}
+      {currentGroup && <div className="workflow-family-versions" aria-label="Versions in the selected workflow family">
+        <strong>Versions in this family</strong>
+        <div>{currentGroup.versions.map(item => <button key={item.id} type="button" disabled={busy}
+          aria-pressed={item.id === selected} onClick={() => chooseWorkflow(item.id)}>
+          <span>Version {item.version}{item.name !== currentGroup.name ? ` · ${item.name}` : ''}</span>
+          <span className={`workflow-status workflow-status-${item.status}`}>{item.status}</span>
+        </button>)}</div>
+      </div>}
       {workflow && <div className="workflow-version">
         <div className="workflow-version-heading">
           <strong>{workflow.name} · version {workflow.version}</strong>
@@ -1174,6 +1335,8 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         {workflow.status === 'draft' && <p className="workflow-guidance">This version is a draft and cannot run yet. Inspect its steps and, when ready, confirm approval below.</p>}
         {workflow.status === 'archived' && <p className="workflow-guidance">This version is archived. Restore it below before running it.</p>}
         {workflow.status === 'approved' && <p className="workflow-guidance">This version is approved. Upload a file below, or inspect its configuration and create a new draft.</p>}
+        {workflow.status === 'approved' && <ApprovedWorkflowSummary workflow={workflow} />}
+        {workflow.status === 'draft' && <DraftVersionComparison key={workflow.id} workflow={workflow} versions={comparisonVersions} sessionBaseId={draftBases[workflow.id]} />}
         <details className="workflow-details workflow-editor">
           <summary>Inspect steps, joins, branches and editing options</summary>
         {workflow.branch_graph && <p>Named CSV outputs: {workflow.branch_graph.outputs.map(output => output.name).join(', ')}.</p>}
@@ -1404,6 +1567,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <summary>Archive or restore this version</summary>
           <label><input type="checkbox" checked={archiveChecked} onChange={event => setArchiveChecked(event.target.checked)} /> Confirm {workflow.status === 'archived' ? 'restoring' : 'archiving'} this version.</label>
           <button disabled={busy || !archiveChecked} onClick={toggleArchive}>{workflow.status === 'archived' ? 'Restore this version' : 'Archive this version'}</button>
+          {!busy && !archiveChecked && <p className="workflow-guidance">Confirm this action before continuing.</p>}
           {workflow.status === 'archived' && <div>
             <p>Permanently delete this version only. Run history, outputs, uploads, other versions and saved join snapshots remain. Remove its reminders and automatic schedules first; delete shared synthetic test cases first if this is the last version. Copies and backups are not removed.</p>
             <label><input type="checkbox" checked={deleteChecked} disabled={busy} onChange={event => setDeleteChecked(event.target.checked)} /> I understand this version will be permanently deleted.</label>
@@ -1416,9 +1580,10 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
           <p>Open the inspection options above to review this version before approving it. Approval enables the version for runs.</p>
           <label><input type="checkbox" checked={approveChecked} onChange={event => setApproveChecked(event.target.checked)} /> I reviewed the steps and want to approve this version.</label>
           <button disabled={busy || !approveChecked} onClick={approveVersion}>Approve workflow version</button>
+          {!busy && !approveChecked && <p className="workflow-guidance">Review the draft and select the confirmation checkbox to approve it.</p>}
         </div>}
       </div>}
-      <h3>2. Upload and match your data</h3>
+      <h3 id="workflow-upload" tabIndex={-1}>2. Upload and match your data</h3>
       {!selected && <p className="workflow-guidance">Select a workflow above to begin.</p>}
       {workflow?.status === 'draft' && <p className="workflow-guidance">Select an approved version or approve this draft before uploading a file for a run.</p>}
       {workflow?.status === 'archived' && <p className="workflow-guidance">Select an approved version or restore this version before uploading a file for a run.</p>}
@@ -1436,10 +1601,11 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         setScheduleHint('')
       }} />
       <div className="button-row">
-        <button className="primary" disabled={!selected || workflow?.status !== 'approved' || !file || busy} onClick={uploadFile}>
+        <button className="primary" disabled={!selected || workflow?.status !== 'approved' || !file || busy} aria-describedby={uploadHelp ? 'workflow-upload-help' : undefined} onClick={uploadFile}>
           {busy ? 'Working…' : 'Upload and match columns'}
         </button>
       </div>
+      {uploadHelp && <p className="workflow-guidance" id="workflow-upload-help">{uploadHelp}</p>}
       {uploadedPath && sheets.length > 0 && <label>Worksheet
         <select value={sheetName} disabled={busy} onChange={async event => {
           const chosen = event.target.value
@@ -1516,8 +1682,17 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         }} /> Join another file after cleaning</label>
         {joinEnabled && <div className="workflow-join">
           <h4>Join inputs</h4>
-          <p>{workflow.join_template ? 'These joins are saved in the approved workflow version. Upload every additional input for each run.' : 'These joins apply to this run unless saved as a new version.'} Inputs can be CSV, TSV, JSON, Parquet or a supported XLSX sheet; the output is CSV and does not retain workbook formatting or formulas. JSON must be an array of flat records with the same fields; Parquet must use supported flat types. XLSX join sheets cannot contain formula cells. Numbers, dates and booleans are converted to text. Keys are compared exactly as text; empty left keys never match. Each added file must have unique, non-empty keys. Its columns use right., right2., and subsequent prefixes. Each joined CSV is limited to 20 MiB and 200 columns; total processing is also limited.</p>
-          <p>Optionally choose an approved, single-input workflow to clean each added input before joining. Its steps are copied into the new version; they do not update automatically. Input workflows with quality rules, pivots, additional worksheets or joins are not supported. Save and approve the new version before running it.</p>
+          <p>{workflow.join_template ? 'These joins are saved in the approved workflow version. Upload every additional input for each run.' : 'These joins apply to this run unless saved as a new version.'} Each added file must have unique, non-empty join keys; keys match exactly.</p>
+          <div className="workflow-join-summary" aria-label="Selected join keys">
+            <p><strong>Main file (left):</strong> {file?.name || 'Protected input'} · key: {leftKey || 'not selected'}</p>
+            <p><strong>Second file (right):</strong> {joinFile?.name || (joinPath ? 'Protected input' : 'not selected')} · key: {rightKey || 'not selected'}</p>
+            {additionalJoins.map((stage, index) => <p key={index}><strong>Join {index + 2}:</strong> previous result key {stage.leftKey || 'not selected'} → input {index + 3} ({stage.file?.name || (stage.path ? 'protected input' : 'not selected')}) key {stage.rightKey || 'not selected'}.</p>)}
+          </div>
+          <details>
+            <summary>Join formats, limits and input cleaning</summary>
+            <p>Inputs can be CSV, TSV, JSON, Parquet or a supported XLSX sheet; the output is CSV and does not retain workbook formatting or formulas. JSON must be an array of flat records with the same fields; Parquet must use supported flat types. XLSX join sheets cannot contain formula cells. Numbers, dates and booleans are converted to text. Empty left keys never match. Added columns use right., right2., and subsequent prefixes. Each joined CSV is limited to 20 MiB and 200 columns; total processing is also limited.</p>
+            <p>Optionally choose an approved, single-input workflow to clean each added input before joining. Its steps are copied into the new version; they do not update automatically. Input workflows with quality rules, pivots, additional worksheets or joins are not supported. Save and approve the new version before running it.</p>
+          </details>
           {workflow.join_template && <button disabled={busy} onClick={() => {
             if (editJoins) applyJoinTemplate(workflow)
             else setEditJoins(true)
@@ -1534,6 +1709,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             setReview(null)
           }} /></label>
           <button disabled={busy || !joinFile} onClick={uploadJoinFile}>Upload second file</button>
+          {!busy && !joinFile && <p className="workflow-guidance">Choose the second data file before uploading it.</p>}
           {joinSheets.length > 0 && <label>Second file worksheet <select value={joinSheet} disabled={busy} onChange={async event => {
             const sheet = event.target.value
             setJoinSheet(sheet)
@@ -1586,6 +1762,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
               rightKey: workflow.additional_join_templates?.[index]?.right_key || '',
             })} /></label>
             <button disabled={busy || !stage.file} onClick={() => uploadAdditionalJoin(index)}>Upload input {index + 3}</button>
+            {!busy && !stage.file && <p className="workflow-guidance">Choose a file for input {index + 3} before uploading it.</p>}
             {stage.sheets?.length > 0 && <label>Worksheet <select value={stage.sheetName} disabled={busy} onChange={async event => {
               const sheet = event.target.value
               updateAdditionalJoin(index, { sheetName: sheet, columns: [] })
@@ -1625,18 +1802,32 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             setReview(null)
           }}>Add another join</button>}
           {!joinsLocked && <button disabled={busy || !joinsReady} onClick={saveJoinVersion}>Save joins as a new draft version</button>}
+          {!joinsLocked && !busy && !joinsReady && <p className="workflow-guidance">Upload every join input and choose its keys before saving the joins.</p>}
           {pendingInputWorkflows && <p>Save and approve the join version to use the chosen input cleaning steps.</p>}
         </div>}
         {workflow.expected_columns.some(column => !mapping[column]) && <p className="workflow-guidance">Choose a matching input column for every required workflow column before validation.</p>}
         {editJoins && <p className="workflow-guidance">Save or cancel join edits before validating this run.</p>}
         {joinEnabled && !joinsReady && <p className="workflow-guidance">Upload each join input and select its worksheet and join columns as needed before validation.</p>}
-        <button className="primary" disabled={busy || editJoins || workflow.expected_columns.some(column => !mapping[column]) || (joinEnabled && (!joinsReady || pendingInputWorkflows))} onClick={prepare}>Validate and review</button>
+        <button className="primary" disabled={busy || editJoins || workflow.expected_columns.some(column => !mapping[column]) || (joinEnabled && (!joinsReady || pendingInputWorkflows))} aria-describedby={validationHelp ? 'workflow-validation-help' : undefined} onClick={prepare}>Validate and review</button>
+        {validationHelp && <p className="workflow-guidance" id="workflow-validation-help">{validationHelp}</p>}
       </div>}
       {error && <div className="workflow-alert" role="alert"><strong>Action could not be completed</strong><p>{error}</p><p>Check the message and your selections, then try again.</p></div>}
     </section>
     <section className="card workflow-review" id="workflow-review" aria-labelledby="workflow-review-heading">
       <h2 id="workflow-review-heading" ref={reviewHeadingRef} tabIndex={-1}>3. Review before running</h2>
       {!review ? <p>After uploading and matching your data, select <strong>Validate and review</strong> above. The review and confirmation button will appear here.</p> : <>
+      <div className="workflow-review-summary">
+        <h3>Review summary</h3>
+        <p><strong>Input:</strong> {file?.name || 'Protected input'} ({review.input_format?.toUpperCase()}{review.sheet_name ? `, worksheet ${review.sheet_name}` : ''}) · {review.input_rows} rows.</p>
+        <p><strong>Mappings:</strong> {Object.entries(mapping).map(([name, value]) => `${name} ← ${value}`).join(', ') || 'None selected'}.</p>
+        <p><strong>Joins:</strong> {review.join
+          ? [review.join, ...(review.additional_joins || [])].map((stage, index) => `Join ${index + 1}: ${stage.left_key} to ${stage.right_key} (${stage.join_type})`).join('; ')
+          : 'None'}.</p>
+        <p><strong>Quality:</strong> {review.quality_findings?.length ? `${review.quality_findings.length} finding(s)${review.quality_blocked ? ', including blocking findings' : ''}` : 'No findings reported'}.</p>
+        <p><strong>Output:</strong> {review.output_manifest?.length
+          ? `Named CSV outputs: ${review.output_manifest.map(output => output.name).join(', ')}`
+          : review.input_format === 'xlsx' && !review.join ? 'XLSX workbook' : 'CSV'}.</p>
+      </div>
       <p>Checked the {review.input_format === 'xlsx' ? 'workbook' : 'CSV'} structure and matched columns across all {review.input_rows} input rows. Values are treated as text; their accuracy is not automatically checked. {review.output_manifest?.length ? 'Named output counts appear below.' : `The output will have ${review.output_rows} rows.`} The tables show the first five rows only and may not correspond after duplicate removal.</p>
       <p>This review expires after ten minutes. If the file changes, review it again before running.</p>
       {review.output_manifest?.length > 0 && review.input_format === 'xlsx' && <p role="alert">Named outputs are CSV. Workbook sheets, formatting and formulas are not preserved; branch input sheets cannot contain formula cells.</p>}
@@ -1684,9 +1875,10 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         {step.branch ? `Branch ${step.branch}: ` : step.sheet_name ? `${step.sheet_name}: ` : step.input_index ? `Input ${step.input_index}: ` : ''}{step.action === 'join' ? `Join: ${step.matched_rows} matched, ${step.unmatched_rows} unmatched; ${step.rows_after} output rows` : `${step.action.replaceAll('_', ' ')}: ${step.rows_before} → ${step.rows_after} rows; ${step.changed} values or rows changed`}
       </li>)}</ol>
       <div className="button-row">
-        <button className="primary" disabled={busy || (review.quality_blocked && !acceptFailures)} onClick={run}>Confirm and run</button>
+        <button className="primary" disabled={busy || (review.quality_blocked && !acceptFailures)} aria-describedby={busy || (review.quality_blocked && !acceptFailures) ? 'workflow-run-help' : undefined} onClick={run}>Confirm and run</button>
         <button disabled={busy} onClick={() => setReview(null)}>Cancel</button>
       </div>
+      {(busy || (review.quality_blocked && !acceptFailures)) && <p className="workflow-guidance" id="workflow-run-help">{busy ? 'An action is in progress.' : 'Review the blocking findings above and explicitly choose to continue, or correct the input and review again.'}</p>}
       </>}
     </section>
     <section className="card workflow-history" id="workflow-history">
@@ -1764,7 +1956,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} />
       </div>
       {!history.length && <p>No workflow runs yet.</p>}
-      {history.map(run => <div className="history-item" key={run.id}>
+      {history.map(run => <div className="history-item" id={`workflow-history-run-${run.id}`} key={run.id}>
         <div>
           <strong>{run.workflow_name}</strong> · {run.status === 'running' ? 'Started; completion not confirmed' : run.status}
           <div>Version {run.workflow_version} · Input: {run.input_name}</div>
@@ -1879,7 +2071,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       currentInputs={[{ path: uploadedPath, sheet: sheetName }, { path: joinPath, sheet: joinSheet },
         ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
       mapping={mapping} request={request} jsonRequest={jsonRequest}
-      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh}
+      revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh} history={history}
       setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} />
   </div>
 }
