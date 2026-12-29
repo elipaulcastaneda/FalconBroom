@@ -11587,19 +11587,9 @@ def _ensure_audit_initialized():
 
 
 def _ensure_consents():
-    """Validate that consent templates/policies are present or warn.
-    In production, missing consents are a hard failure.
-    """
-    try:
-        cons = Path('data') / 'consents'
-        if not any(path.match('consent_*.json') for path in _consent_record_files(cons)):
-            if os.environ.get('ENV') == 'production':
-                raise Exception('No consent templates found in data/consents for production')
-            else:
-                logging.getLogger('fbroom.startup').warning('No consent templates found (dev only)')
-        return True
-    except Exception:
-        raise
+    """Validate consent receipt storage without requiring prior user receipts."""
+    _consent_record_files(Path('data') / 'consents')
+    return True
 
 
 def _perform_data_migrations():

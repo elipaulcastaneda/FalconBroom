@@ -17,6 +17,7 @@ import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
 import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
+import { authRedirectUrl } from './authRedirect.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
 
 function BetaDataNotice() {
@@ -1828,7 +1829,15 @@ export default function App() {
     try {
       // Use Supabase client for signup
       const supabase = (await import('./supabaseClient')).default
-      const { data, error } = await supabase.auth.signUp({ email, password: signupPassword, options: { data: { username: signupUsername || email } } })
+      const signupOptions = { data: { username: signupUsername || email } }
+      if (!isDesktop) {
+        signupOptions.emailRedirectTo = authRedirectUrl(import.meta.env.BASE_URL, window.location.origin)
+      }
+      const { error } = await supabase.auth.signUp({
+        email,
+        password: signupPassword,
+        options: signupOptions,
+      })
       if (error) { addToast('Signup failed: ' + error.message, 'error'); return }
       addToast('Account created. Check ' + email + ' for a verification link, then sign in.', 'success', 8000)
       setLoginIdentity(email)
@@ -1841,7 +1850,11 @@ export default function App() {
     if (!email || !email.includes('@')) { addToast('Enter your account email in the sign-in box first', 'warn'); return }
     try {
       const supabase = (await import('./supabaseClient')).default
-      const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin })
+      const { error } = await supabase.auth.resetPasswordForEmail(email, {
+        redirectTo: isDesktop
+          ? window.location.origin
+          : authRedirectUrl(import.meta.env.BASE_URL, window.location.origin),
+      })
       if (error) { addToast('Reset failed: ' + error.message, 'error'); return }
       addToast('Password reset email sent to ' + email, 'success', 6000)
     } catch (e) { addToast('Reset error: ' + e.message, 'error') }
@@ -5510,7 +5523,7 @@ export default function App() {
       {accountWorkflowEnabled && workflowStorageError && <div role="alert">{workflowStorageError}</div>}
       <header className="app-header">
         <div className="logo-wrap">
-          <img src="/logo.svg" alt="FalconBroom logo" className="app-logo" />
+          <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="FalconBroom logo" className="app-logo" />
           <h1 className="app-title">FalconBroom</h1>
         </div>
       </header>

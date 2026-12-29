@@ -71,6 +71,14 @@ def test_source_access_requires_auth_and_ownership(client):
     assert {item["path"] for item in client.get("/uploads", headers=headers).json()["uploads"]} == {own}
 
 
+def test_remote_upload_requires_auth(client):
+    response = client.post(
+        "/upload",
+        files={"file": ("sample.csv", b"id,name\n1,Alice\n", "text/csv")},
+    )
+    assert response.status_code == 401
+
+
 def test_xlsx_source_preview_uses_selected_worksheet_and_owned_original(client):
     headers = {"x-test-user": "alice"}
     uploaded = client.post(

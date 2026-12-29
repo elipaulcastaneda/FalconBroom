@@ -25,6 +25,9 @@ These examples appear in the API docs at `/docs` when the backend is running.
 
 Explain recipe steps (GET):
 
+Replace `test_explain_abcdef` with an existing recipe ID from your development
+workspace; the example ID is not a bundled recipe.
+
 ```bash
 curl -G 'http://127.0.0.1:3009/recipes/test_explain_abcdef/explain' \
 	--data-urlencode 'sample_rows=5'

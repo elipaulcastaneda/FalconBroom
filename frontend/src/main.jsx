@@ -1,6 +1,7 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
 import { watchDesktopAccount } from "./desktopAccountSwitch.mjs"
+import { BACKEND, browserConfigError } from "./config"
 import "./styles.css"
 
 const rootEl = document.getElementById("root")
@@ -63,7 +64,21 @@ function DesktopAccountBoundary({ App, supabase, isDesktop }) {
 
 // App is imported dynamically so an error while loading its modules is shown instead of a blank window.
 Promise.all([import("./App"), import("./supabaseClient"), import("./credentialStorage")])
-  .then(([{ default: App }, { default: supabase }, { isDesktop }]) => {
+  .then(([{ default: App }, { default: supabase, supabaseConfigured }, { isDesktop }]) => {
+    if (!isDesktop && import.meta.env.PROD) {
+      if (browserConfigError) {
+        showStartupError(new Error(browserConfigError))
+        return
+      }
+      if (!supabaseConfigured) {
+        showStartupError(new Error("This web build is missing its Supabase URL or publishable key."))
+        return
+      }
+      if (!BACKEND) {
+        showStartupError(new Error("This web build has no configured API URL."))
+        return
+      }
+    }
     createRoot(rootEl).render(
       <ErrorBoundary>
         <DesktopAccountBoundary App={App} supabase={supabase} isDesktop={isDesktop} />

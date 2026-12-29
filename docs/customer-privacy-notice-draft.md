@@ -1,6 +1,6 @@
 # FalconBroom Privacy Notice (Draft)
 
-Last updated: December 24, 2026
+Last updated: December 27, 2026
 
 This draft is provided for review and has not been finalized.
 
@@ -148,10 +148,11 @@ records. These records can include schedule, connection and run identifiers,
 output names and hashes, timestamps, attempt counts, status and error messages;
 error messages may include details of a failing operation. Downstream run
 history records the upstream schedule and run, connection, selected output and
-output hash. The operations overview displays schedule status, queue and
-archive counts, backlog age, errors, and recent run timing and lineage. These
-details may reveal information about your work even when they do not contain
-the original rows. Hashes are not anonymization.
+output hash. The operations overview displays schedule names and status,
+queue and archive counts, backlog age when recorded, warnings, recent result
+messages and timing. Schedule details and run history can show lineage and
+additional error details. These details may reveal information about your work
+even when they do not contain the original rows. Hashes are not anonymization.
 
 Failed connected inputs remain queued for review. After reviewing the history,
 you can explicitly move an item to the dead-letter archive, replay it, or
@@ -246,6 +247,13 @@ removed when the app's workspace is cleared.
 Software or another person with access to the same Windows user profile and
 its vault keys may still access local data; separate Windows profiles provide
 a stronger device boundary.
+
+You can preview an evidence report derived from saved workflow history and
+explicitly save it as HTML, JSON or Markdown. The report excludes row values,
+but may include filenames, hashes, workflow and column names, mappings, quality
+findings and timestamps. Saved reports are unencrypted and remain outside the
+vault and local-workspace cleanup. They are not digital signatures or proof of
+delivery.
 
 The separately confirmed **Clear local workspace** control removes FalconBroom's
 local uploads, outputs, recipes, inspections, history and snapshots for all

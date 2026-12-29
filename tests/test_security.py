@@ -64,6 +64,13 @@ def test_sensitive_routes_require_auth_in_production(monkeypatch, method, path, 
     assert response.status_code == 401
 
 
+def test_production_startup_allows_empty_consent_receipt_store(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ENV", "production")
+
+    assert fb._ensure_consents() is True
+
+
 def test_sensitive_routes_remain_available_in_local_mode(monkeypatch):
     monkeypatch.delenv("ENV", raising=False)
     monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "1")

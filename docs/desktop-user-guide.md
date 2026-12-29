@@ -165,6 +165,10 @@ the history section when the referenced run is not listed.
   filters to find schedules, then select **View schedule and actions** to manage
   one. Upcoming checks exclude checks already due. The overview does not count
   files waiting in a folder or guarantee that a run's output was reviewed.
+  **Needs attention** includes paused schedules, inputs awaiting review,
+  freshness, relationship and quality warnings, and connected backlog items;
+  it is not a comprehensive error or completeness check. An unrecorded
+  backlog age does not establish that no work is waiting.
 - A changed input format or column set pauses a schedule for **Review changed
   input schema**. Review the old and new columns, formats and suggested main
   column mappings; suggestions are not applied automatically. Explicitly
@@ -175,8 +179,8 @@ the history section when the referenced run is not listed.
 - Automatic schedules can be connected after the upstream schedule has a
   successful run. Select a single CSV output, or one named CSV branch output,
   and a downstream schedule. The connected output replaces the downstream
-  schedule's main input; saved join inputs remain as configured. Successful
-  An upstream run enters the encrypted, account-scoped outbox only after
+  schedule's main input; saved join inputs remain as configured. An upstream
+  run enters the encrypted, account-scoped outbox only after
   workflow completion, blocking quality checks and any configured change
   report pass. Optional delivery to a local folder is not a connection gate.
   Outbox dispatch is retried during later schedule checks and is idempotent if
@@ -202,6 +206,11 @@ For folder matching, recovery after interruption, calendar time zones,
 retention, reconciliation, SQLite and size limits, follow the
 [schedule tests](workflow-testing.md#9-test-reminders-and-automatic-schedules).
 Inspect history and any destination before retrying: duplicates are possible.
+
+The **Evidence report** in run history can be previewed and explicitly saved
+as HTML, JSON or Markdown. It contains run metadata, not row values, but names,
+hashes, mappings and findings can be sensitive. Saved reports are unencrypted;
+they are not digital signatures or proof of delivery.
 
 ## Settings
 

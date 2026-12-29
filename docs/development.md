@@ -67,14 +67,14 @@ use the Tauri app for desktop testing. See the [desktop user guide](desktop-user
 Prerequisites:
 - Rust toolchain (`rustup` + `cargo`) installed
 - Node.js + npm installed
-- Python 3.11 recommended (install from https://python.org). Newer Python versions such as 3.14 may not yet have prebuilt wheels for some native dependencies used by this project (e.g., `duckdb`, `polars`). The build and packaging scripts assume Python 3.11 or a compatible system Python is available in PATH.
+- Python 3.12 is used by the release workflow (install from https://python.org). Other versions may lack compatible wheels for some native dependencies. The build and packaging scripts use the selected Python environment.
 
-Note: if you already have Python 3.11 installed you can create a venv and install dependencies:
+If you have Python 3.12 installed you can create a venv and install dependencies:
 
 Windows (PowerShell):
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt
@@ -83,7 +83,7 @@ python -m pip install -r requirements.txt
 macOS / Linux:
 
 ```bash
-python3.11 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements.txt

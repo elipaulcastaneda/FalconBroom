@@ -53,6 +53,11 @@ save it as `orders.xlsx`. Each sheet selected for use as a workflow table
 needs unique, non-empty text headers in its first row. Keep this simple test
 workbook free of charts, rich text and other unsupported features.
 
+For larger synthetic examples, see the [toy procurement and online-order
+dataset](../samples/toy_workflow_test_data_20261225/README.md). Its catalog has
+one row per SKU; order and procurement files repeat SKUs and cannot be used as
+the right side of a SKU join without first creating unique right-side keys.
+
 ## 1. Create, approve and run a blank workflow
 
 1. Open **Source**. Under **Data file and task setup**, click **Upload file**
@@ -332,12 +337,16 @@ output has duplicate or blank keys. The next run should show
 `change_report_failed`, retain the run in history with a failed gate, and add
 no downstream queue item.
 
-To exercise dispatch recovery, pause the downstream schedule after connecting
-it, trigger an upstream run, then restart or close and reopen the desktop app
-before the next schedule check. The outbox should dispatch exactly one queued
-item, even if the queue write happened before the interruption. The overview
-should report pending counts, oldest backlog age, dead letters, outbox items
-awaiting dispatch, last successful time and duration. In the downstream
+To test a queued item surviving restart, pause the downstream schedule after
+connecting it, run the upstream, then close and reopen the app. Check that
+the queued item remains before resuming the downstream schedule. Dispatch may
+already have completed immediately after the upstream run, so this alone does
+not test recovery of an interrupted outbox dispatch. The automated test in
+`tests/test_reusable_workflows.py` constructs a pending outbox after a queue
+write and verifies that recovery does not add a duplicate.
+
+The overview should report pending counts, oldest backlog age, dead letters,
+outbox items awaiting dispatch, last successful time and duration. In the downstream
 schedule, use **Skip to dead-letter archive** on a pending item, then verify
 that it leaves the active queue and appears in the archive. **Replay** should
 put it at the head of the queue and permit processing; **Delete archived item**
@@ -521,6 +530,9 @@ deletion, but a deleted version cannot be restored through the app.
   row 1. Check for unsupported rich text, shared/array formulas, error cells,
   defined names, drawings or other workbook features. Do not assume header
   changes alone resolve every 400 error.
+- **The right join key must be unique:** choose a second input with nonempty,
+  unique keys. Repeated SKU rows on both sides are not a supported
+  many-to-many workflow join; a unique catalog lookup can be the right input.
 - **No automatic run:** confirm the app is open and signed in, the time is due,
   the schedule is active, and the inputs remain available. Read **Last result**
   and history before retrying.

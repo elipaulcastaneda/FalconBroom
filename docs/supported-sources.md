@@ -5,6 +5,8 @@ These notes describe source-tree functionality; integrations may require configu
 ## Demo and file picking
 
 - A small demo dataset is available at `samples/demo/customers.csv`.
+- Larger synthetic workflow examples and expected results are documented in
+  [toy procurement and online orders](../samples/toy_workflow_test_data_20261225/README.md).
 - A sample recipe is at `samples/demo_recipe.json` which runs imputations and normalization and writes to `data/output/customers_cleaned.csv`.
 - Source offers direct uploads of CSV, TSV, text, Markdown, XLSX, DOCX,
   PPTX and Google shortcut files. Local exports of Google Workspace files can

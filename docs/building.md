@@ -23,6 +23,21 @@ The sidecar script builds a one-file PyInstaller backend and copies it to
 that sidecar and runs the frontend build. The NSIS installer is written under
 `src-tauri/target/release/bundle/nsis`. Rebuild the sidecar after backend
 changes; changing source files alone does not update an existing installer.
+The installer also embeds the current frontend and privacy notice; rebuild it
+after changes to either. The build alone does not create a checksum file.
+
+After building, generate a fresh checksum for the exact installer being
+distributed (change the filename if the version differs):
+
+```powershell
+Set-Location target\release\bundle\nsis
+$installer = 'FalconBroom_0.1.2_x64-setup.exe'
+$hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+"$hash  $installer" | Set-Content -Encoding ascii SHA256SUMS.txt
+```
+
+This assumes the current directory is `src-tauri` after the build command.
+Regenerate the checksum whenever the installer is rebuilt.
 
 These commands have not been verified as a complete installer build on every
 machine. Test installation, account isolation, vault recovery, workflows,
