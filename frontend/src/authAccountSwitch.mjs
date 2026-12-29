@@ -1,4 +1,4 @@
-export function watchDesktopAccount(auth, onChange) {
+export function watchAuthenticatedAccount(auth, onChange) {
   let current = null
   const { data } = auth.onAuthStateChange((_event, session) => {
     const id = typeof session?.user?.id === 'string' ? session.user.id : null

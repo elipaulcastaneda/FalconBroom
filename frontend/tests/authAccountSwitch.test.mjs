@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { watchDesktopAccount } from '../src/desktopAccountSwitch.mjs'
+import { watchAuthenticatedAccount } from '../src/authAccountSwitch.mjs'
 
-test('resets the desktop view when the signed-in account changes', () => {
+test('resets the view when the authenticated account changes', () => {
   let listener
   let unsubscribed = false
   const changes = []
-  const stop = watchDesktopAccount({
+  const stop = watchAuthenticatedAccount({
     onAuthStateChange(callback) {
       listener = callback
       return { data: { subscription: { unsubscribe() { unsubscribed = true } } } }

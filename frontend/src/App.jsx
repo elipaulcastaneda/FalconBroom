@@ -17,6 +17,7 @@ import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
 import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
+import { browserWorkflowStorageKey } from './workflowStorageKeys.mjs'
 import { authRedirectUrl } from './authRedirect.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
 
@@ -175,7 +176,10 @@ function loadUploadHistory(owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const raw = window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'history') : "falconbroom-upload-history")
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'history')
+      : !isDesktop ? browserWorkflowStorageKey('history', owner) : "falconbroom-upload-history"
+    if (!key) return []
+    const raw = window.localStorage.getItem(key)
     if (!raw) return []
     const parsed = JSON.parse(raw)
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow history')
@@ -190,7 +194,10 @@ function loadUploadDrafts(owner) {
   try {
     if (accountWorkflowEnabled) return {}
     if (isDeletionTestEnabled && !owner) return {}
-    const parsed = JSON.parse(window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts') : "falconbroom-upload-drafts") || "{}")
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts')
+      : !isDesktop ? browserWorkflowStorageKey('drafts', owner) : "falconbroom-upload-drafts"
+    if (!key) return {}
+    const parsed = JSON.parse(window.localStorage.getItem(key) || "{}")
     if (isDeletionTestEnabled && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('Invalid test workflow drafts')
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
   } catch (error) {
@@ -203,7 +210,9 @@ function loadWorkflowCheckpoints(userId, owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints') : `falconbroom-workflow-checkpoints:${userId || "local"}`
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints')
+      : !isDesktop ? browserWorkflowStorageKey('checkpoints', owner) : `falconbroom-workflow-checkpoints:${userId || "local"}`
+    if (!key) return []
     const parsed = JSON.parse(window.localStorage.getItem(key) || "[]")
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow checkpoints')
     return Array.isArray(parsed) ? parsed : []
@@ -482,6 +491,14 @@ export default function App() {
   const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
   const [workflowNotificationError, setWorkflowNotificationError] = useState('')
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
+  useEffect(() => {
+    if (isDesktop || isDeletionTestEnabled) return
+    const owner = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
+    setWorkflowOwner(owner)
+    setUploadHistory(loadUploadHistory(owner))
+    setWorkflowCheckpoints(loadWorkflowCheckpoints(userId, owner))
+    setUploadsList([])
+  }, [accountUser?.id, userId])
   const schedulePassphrases = useRef({ owner: null, values: {} })
   if (schedulePassphrases.current.owner !== workflowAccount.current) {
     schedulePassphrases.current = { owner: workflowAccount.current, values: {} }
@@ -952,11 +969,16 @@ export default function App() {
       return
     }
     try {
+      if (!isDesktop && (!workflowOwner || workflowOwner !== workflowAccount.current)) {
+        throw new Error('Authenticated account is unavailable')
+      }
       return writeWorkflowData(() => {
         const next = change(readWorkflowData(kind))
         const key = isDeletionTestEnabled ? testWorkflowKey(workflowOwner, kind)
-          : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
-            : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
+          : !isDesktop ? browserWorkflowStorageKey(kind, workflowOwner)
+            : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
+              : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
+        if (!key) throw new Error('Authenticated account storage is unavailable')
         window.localStorage.setItem(key, JSON.stringify(next))
         updateDisplay(next)
       })
