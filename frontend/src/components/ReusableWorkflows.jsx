@@ -281,7 +281,7 @@ function buildTransformStep(t) {
   throw new Error('Choose a transformation.')
 }
 
-export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases }) {
+export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases, webMode = false }) {
   const [workflows, setWorkflows] = useState([])
   const [history, setHistory] = useState([])
   const [schedules, setSchedules] = useState([])
@@ -454,7 +454,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         body: input,
       })
     }
-    const upload = uploadRequest(input, true)
+    const upload = uploadRequest(input, !webMode)
     return jsonRequest(request, `${BACKEND}${upload.path}`, upload.options)
   }
 
@@ -1952,7 +1952,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       </details>
       <div className="workflow-export">
         <h3>Download options</h3>
-        <p>These options apply to downloads below. Saving a local copy remains unencrypted.</p>
+        <p>{webMode ? 'Workflow outputs are stored encrypted at rest on the account service. Downloads are decrypted only for your authenticated request.' : 'These options apply to downloads below. Saving a local copy remains unencrypted.'}</p>
         <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} />
       </div>
       {!history.length && <p>No workflow runs yet.</p>}
@@ -2004,7 +2004,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         </div>
         <div className="workflow-output-actions">
         {['completed', 'failed', 'blocked'].includes(run.status) && <button disabled={busy} onClick={() => deleteRun(run)}>Delete run and vault output</button>}
-        {run.status === 'completed' && run.output_path && <button disabled={busy} onClick={() => saveLocalOutput(run)}>Save unencrypted copy to a local folder</button>}
+        {!webMode && run.status === 'completed' && run.output_path && <button disabled={busy} onClick={() => saveLocalOutput(run)}>Save unencrypted copy to a local folder</button>}
         {run.status === 'completed' && run.output_path && (encrypted ? <button onClick={() => encryptedOutput(run.output_path)}>Download encrypted ZIP</button> : <DownloadLink
           request={request}
           url={`${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`}
@@ -2072,6 +2072,6 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
       mapping={mapping} request={request} jsonRequest={jsonRequest}
       revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh} history={history}
-      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} />
+      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} webMode={webMode} />
   </div>
 }

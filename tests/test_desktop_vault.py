@@ -1,4 +1,5 @@
 import csv
+import base64
 import io
 import json
 import os
@@ -14,6 +15,146 @@ import pyzipper
 from fastapi.testclient import TestClient
 
 from fbroom import desktop_recovery, desktop_vault, main as fb
+
+
+def _cloud_key():
+    return base64.urlsafe_b64encode(os.urandom(32)).decode("ascii")
+
+
+def _reset_vault(monkeypatch):
+    monkeypatch.setattr(desktop_vault, "_root", None)
+    monkeypatch.setattr(desktop_vault, "_master_key", None)
+    monkeypatch.setattr(desktop_vault, "_cloud_mode", False)
+
+
+def test_cloud_vault_encrypts_data_and_fails_closed_on_key_change(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    key = _cloud_key()
+    _reset_vault(monkeypatch)
+    desktop_vault.initialize_cloud(root, key)
+
+    source = root / "uploads" / "sample.csv"
+    source.parent.mkdir()
+    desktop_vault.write_encrypted_bytes(source, b"private,value\n")
+    assert not source.exists()
+    assert desktop_vault.encrypted_path(source).is_file()
+    assert desktop_vault.read_bytes(source) == b"private,value\n"
+
+    _reset_vault(monkeypatch)
+    with pytest.raises(desktop_vault.DesktopVaultUnlockError, match="key changed"):
+        desktop_vault.initialize_cloud(root, _cloud_key())
+
+
+def test_cloud_vault_refuses_unmarked_encrypted_data_and_cleans_request_workspace(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    uploads = root / "uploads"
+    uploads.mkdir(parents=True)
+    (uploads / "old.fbenc").write_bytes(b"existing encrypted data")
+    _reset_vault(monkeypatch)
+    with pytest.raises(desktop_vault.DesktopVaultUnlockError, match="without a cloud vault key marker"):
+        desktop_vault.initialize_cloud(root, _cloud_key())
+
+    (uploads / "old.fbenc").unlink()
+    desktop_vault.initialize_cloud(root, _cloud_key())
+    with desktop_vault.request_workspace() as workspace:
+        private_file = workspace / "private.csv"
+        private_file.write_bytes(b"temporary plaintext")
+        assert private_file.read_bytes() == b"temporary plaintext"
+    assert not workspace.exists()
+
+
+def test_cloud_vault_migrates_existing_plaintext_files(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    uploads = root / "uploads"
+    uploads.mkdir(parents=True)
+    source = uploads / "legacy.csv"
+    source.write_bytes(b"legacy,private\n")
+    _reset_vault(monkeypatch)
+    desktop_vault.initialize_cloud(root, _cloud_key())
+
+    assert desktop_vault.migrate_plaintext_files((uploads,)) == 1
+    assert not source.exists()
+    assert desktop_vault.encrypted_path(source).is_file()
+    assert desktop_vault.read_bytes(source) == b"legacy,private\n"
+
+
+def test_cloud_account_workflow_storage_is_encrypted_and_account_scoped(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _reset_vault(monkeypatch)
+    desktop_vault.initialize_cloud(Path("data"), _cloud_key())
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "0")
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    users = {
+        "a": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "b": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    }
+
+    def authenticate(request):
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        return {"id": users[token]} if token in users else None
+
+    monkeypatch.setattr(fb, "_require_auth", authenticate)
+    client = TestClient(fb.app)
+    headers_a = {
+        "Authorization": "Bearer a",
+        "X-FalconBroom-Expected-Account": users["a"],
+    }
+    headers_b = {
+        "Authorization": "Bearer b",
+        "X-FalconBroom-Expected-Account": users["b"],
+    }
+
+    assert client.get("/desktop/reusable-workflows", headers=headers_a).json() == {"workflows": []}
+    changed_account = client.get(
+        "/desktop/reusable-workflows",
+        headers={**headers_a, "X-FalconBroom-Expected-Account": users["b"]},
+    )
+    assert changed_account.status_code == 409
+    assert client.get("/desktop/account-workflow/checkpoints", headers=headers_a).json()["data"] == []
+    saved = client.put(
+        "/desktop/account-workflow/checkpoints",
+        headers=headers_a,
+        json={"data": [{"title": "Account A private checkpoint"}], "revision": None},
+    )
+    assert saved.status_code == 200, saved.text
+    assert client.get("/desktop/account-workflow/checkpoints", headers=headers_b).json()["data"] == []
+    assert client.get("/desktop/account-workflow/checkpoints", headers=headers_a).json()["data"] == [
+        {"title": "Account A private checkpoint"}
+    ]
+    encrypted_files = list((Path("data") / "account_workflows").rglob("*.fbenc"))
+    assert len(encrypted_files) == 1
+    assert b"Account A private checkpoint" not in encrypted_files[0].read_bytes()
+
+
+def test_cloud_upload_is_encrypted_and_owned_by_authenticated_account(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for folder in ("uploads", "outputs", "recipes", "history", "inspections"):
+        (Path("data") / folder).mkdir(parents=True, exist_ok=True)
+    _reset_vault(monkeypatch)
+    desktop_vault.initialize_cloud(Path("data"), _cloud_key())
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "0")
+
+    def authenticate(request):
+        token = request.headers.get("authorization", "").removeprefix("Bearer ")
+        return {"id": f"account-{token}"} if token in {"a", "b"} else None
+
+    monkeypatch.setattr(fb, "_require_auth", authenticate)
+    client = TestClient(fb.app)
+    response = client.post(
+        "/upload",
+        headers={"Authorization": "Bearer a"},
+        files={"file": ("private.csv", b"name,value\nAlice,1\n", "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    source = Path(response.json()["path"])
+    assert not source.exists()
+    assert desktop_vault.encrypted_path(source).is_file()
+    assert fb._require_owned_file(str(source), {"id": "account-a"}) == source.resolve()
+    with pytest.raises(fb.HTTPException) as error:
+        fb._require_owned_file(str(source), {"id": "account-b"})
+    assert error.value.status_code == 404
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Desktop vault key protection uses Windows DPAPI")

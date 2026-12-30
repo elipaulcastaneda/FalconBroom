@@ -1,7 +1,7 @@
 const kinds = ['checkpoints', 'drafts', 'history']
 const copy = value => JSON.parse(JSON.stringify(value))
 
-export function createDesktopWorkflowStore(account, backend, fetcher, onError) {
+export function createAccountWorkflowStore(account, backend, fetcher, onError) {
   const entries = {}
   const controller = new AbortController()
   let closed = false

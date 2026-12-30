@@ -365,7 +365,7 @@ if os.environ.get('ENV') == 'production':
         allow_origins=origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-FalconBroom-Expected-Account"],
     )
 else:
     # Development: allow localhost and tauri schemes
@@ -2816,6 +2816,12 @@ class _WorkflowChainBudget:
 
 def _reusable_workflow_user(request: Request):
     user = _file_access_user(request)
+    if desktop_vault.is_cloud_enabled() and not _is_local_desktop_mode():
+        if not user:
+            raise HTTPException(status_code=401, detail="Authenticated account required")
+        if request.headers.get("X-FalconBroom-Expected-Account", "") != str(user["id"]):
+            raise HTTPException(status_code=409, detail="Account changed; reload workflow data")
+        return user
     if not remote_services.desktop_mode() or not desktop_vault.is_initialized() or current_account() is None or not user:
         raise HTTPException(status_code=403, detail="A verified local desktop account is required")
     return user
@@ -3161,6 +3167,8 @@ def _reusable_workflow_preview_rows(rows, formula_values=None):
 
 
 def _reusable_workflow_key():
+    if desktop_vault.is_cloud_enabled():
+        return desktop_vault.derive_key("reusable workflow review tokens")
     secret = os.environ.get("FALCONBROOM_DESKTOP_SECRET", "")
     if not secret:
         raise HTTPException(status_code=503, detail="Desktop session is unavailable")
@@ -11424,6 +11432,21 @@ async def _startup_event():
         await asyncio.to_thread(_check_dirs)
         # validate secrets and config (may raise in production)
         await asyncio.to_thread(_validate_essential_config)
+        if os.environ.get("ENV", "").strip().lower() == "production" and not _is_local_desktop_mode():
+            await asyncio.to_thread(desktop_vault.initialize_cloud, Path("data"))
+            migrated = await asyncio.to_thread(
+                desktop_vault.migrate_plaintext_files,
+                (
+                    Path(UPLOAD_DIR),
+                    Path(OUTPUTS_DIR),
+                    Path(RECIPES_DIR),
+                    Path(HISTORY_DIR),
+                    Path(INSPECTIONS_DIR),
+                    Path("data") / "account_workflows",
+                ),
+            )
+            if migrated:
+                logger.info("Encrypted %s existing cloud data files", migrated)
         # ensure audit subsystem initialized and write a startup audit record
         await asyncio.to_thread(_ensure_audit_initialized)
         # validate consents/policies
@@ -12510,6 +12533,17 @@ def _desktop_account_workflow_path(project_url: str, user_id: str, kind: str) ->
 
 
 async def _verified_desktop_workflow_path(request: Request, kind: str) -> Path:
+    if desktop_vault.is_cloud_enabled() and not _is_local_desktop_mode():
+        user = _require_auth(request)
+        if request.headers.get("X-FalconBroom-Expected-Account", "") != str(user.get("id") or ""):
+            raise HTTPException(status_code=409, detail="Account changed; reload workflow data")
+        project_url = os.environ.get("SUPABASE_URL", "")
+        if not project_url:
+            raise HTTPException(status_code=503, detail="Cloud account storage is unavailable")
+        try:
+            return _desktop_account_workflow_path(project_url, str(user["id"]), kind)
+        except ValueError as error:
+            raise HTTPException(status_code=401, detail="Invalid authenticated account") from error
     if (
         not _is_local_desktop_mode()
         or not os.environ.get("FALCONBROOM_DESKTOP_SECRET")

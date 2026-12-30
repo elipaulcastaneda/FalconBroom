@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDesktopWorkflowStore } from '../src/desktopWorkflowStore.mjs'
+import { createAccountWorkflowStore } from '../src/accountWorkflowStore.mjs'
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const revision = char => char.repeat(64)
@@ -9,7 +9,7 @@ const response = (status, data) => ({ ok: status === 200, status, json: async ()
 test('loads account-bound data and serializes updates with revisions', async () => {
   const calls = []
   let release
-  const store = createDesktopWorkflowStore('account-a', 'local', async (url, options) => {
+  const store = createAccountWorkflowStore('account-a', 'local', async (url, options) => {
     calls.push({ url, options })
     if (!options.method) return response(200, {
       data: url.endsWith('/drafts') ? {} : [], revision: null,
@@ -39,7 +39,7 @@ test('loads account-bound data and serializes updates with revisions', async () 
 test('a conflict pauses queued saves rather than overwriting newer data', async () => {
   const errors = []
   let writes = 0
-  const store = createDesktopWorkflowStore('account-a', 'local', async (url, options) => {
+  const store = createAccountWorkflowStore('account-a', 'local', async (url, options) => {
     if (!options.method) return response(200, {
       data: url.endsWith('/drafts') ? {} : [], revision: null,
     })
@@ -58,7 +58,7 @@ test('a conflict pauses queued saves rather than overwriting newer data', async 
 
 test('closing an account stops queued saves', async () => {
   let writes = 0
-  const store = createDesktopWorkflowStore('account-a', 'local', async (url, options) => {
+  const store = createAccountWorkflowStore('account-a', 'local', async (url, options) => {
     if (!options.method) return response(200, {
       data: url.endsWith('/drafts') ? {} : [], revision: null,
     })
@@ -73,7 +73,7 @@ test('closing an account stops queued saves', async () => {
 })
 
 test('invalid stored data prevents workflow access instead of treating it as empty', async () => {
-  const store = createDesktopWorkflowStore('account-a', 'local', async url => response(200, {
+  const store = createAccountWorkflowStore('account-a', 'local', async url => response(200, {
     data: url.endsWith('/checkpoints') ? {} : url.endsWith('/drafts') ? {} : [],
     revision: null,
   }), error => assert.fail(error.message))

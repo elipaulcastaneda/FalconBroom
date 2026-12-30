@@ -231,7 +231,7 @@ function SchemaApproval({ schedule, request, jsonRequest, onSchedulesChanged }) 
   </section>
 }
 
-export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases, history }) {
+export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases, history, webMode = false }) {
   const [schedules, setSchedules] = useState([])
   const [schedulesLoaded, setSchedulesLoaded] = useState(false)
   const [scheduleLoadError, setScheduleLoadError] = useState('')
@@ -627,7 +627,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     <section className="card" id="workflow-automatic">
     <h2>Automatic workflow schedules</h2>
     <p>Optional: an approved version runs only while this desktop app is open, you are signed in and online account verification succeeds. Missed times run once when available. A run already started may finish after sign-out. The saved version and selected column mappings do not change automatically.</p>
-    <p>Exact files are read at their selected paths. Folder inputs are scanned only at scheduled checks; originals are never changed. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.</p>
+    <p>{webMode
+      ? 'Schedules use uploaded account-owned vault inputs, with encrypted snapshots and outputs. Automatic checks run only while this browser app is open and signed in; continuous scheduling requires a persistent worker.'
+      : 'Exact files are read at their selected paths. Folder inputs are scanned only at scheduled checks; originals are never changed. Successfully read local inputs are retained as encrypted snapshots; completed outputs are also stored in the account vault. Schema changes, blocking quality rules, errors or interruptions pause the schedule; inspect history before resuming. Warnings do not block runs.'}</p>
     <p>Connected runs are queued only after workflow completion, blocking quality checks and any configured change report pass. Optional delivery to a folder is not a connection success gate. Failed queued inputs remain reviewable; skipping archives them, and replay requires an explicit action.</p>
     {schedules.length > 1 && <fieldset>
       <legend>Connect automatic workflows</legend>
@@ -674,7 +676,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {item.connection_from && <p>Receives {item.connection_from.output_name || 'single output'} from {schedules.find(source => source.id === item.connection_from.upstream_schedule_id)?.workflow_name || item.connection_from.upstream_schedule_id}.</p>}
       </div>)}
     </fieldset>}
-    <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain. Optional Windows notifications use a generic message that Windows may retain after sign-out.</p>
+    <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain.{!webMode && ' Optional Windows notifications use a generic message that Windows may retain after sign-out.'}</p>
     {workflow?.status === 'approved' ? <div>
       <p>Configure {workflow.name}, version {workflow.version}. Column mappings use the choices above; other columns must match by name.</p>
       <p>Only joins saved in this approved version are included; unsaved manual joins are not scheduled.</p>
@@ -689,9 +691,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           <label>Input source
             <select value={kind} disabled={busy} onChange={event => updateInput(index, { kind: event.target.value, path: '', sheet: event.target.value === 'vault' ? null : '' })}>
               <option value="vault">Use the uploaded vault input above</option>
-              <option value="local">Use an exact local file</option>
-              <option value="folder">Scan a local folder</option>
-              <option value="sqlite">Read a SQLite table</option>
+              {!webMode && <option value="local">Use an exact local file</option>}
+              {!webMode && <option value="folder">Scan a local folder</option>}
+              {!webMode && <option value="sqlite">Read a SQLite table</option>}
             </select>
           </label>
           {kind === 'local' && <button disabled={busy} onClick={() => chooseInput(index)}>Choose local file</button>}
@@ -714,7 +716,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           </label>}
         </fieldset>
       })}
-      <p>Folder joins require a main input folder. Matching uses the same filename without extension, ignoring case. Existing files are included; new or changed matched sets run separately. Files modified within 60 seconds wait; this cannot guarantee another application has finished writing. Missing or ambiguous matches pause the schedule. Subfolders are not scanned.</p>
+      {!webMode && <p>Folder joins require a main input folder. Matching uses the same filename without extension, ignoring case. Existing files are included; new or changed matched sets run separately. Files modified within 60 seconds wait; this cannot guarantee another application has finished writing. Missing or ambiguous matches pause the schedule. Subfolders are not scanned.</p>}
       </fieldset>
       <fieldset className="workflow-schedule-group">
       <legend>2. Timing</legend>
@@ -750,18 +752,19 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       <fieldset className="workflow-schedule-group">
       <legend>3. Optional processing and warnings</legend>
       <label><input type="checkbox" checked={allowExtra} disabled={busy} onChange={event => { setAllowExtra(event.target.checked); setConfirm(false) }} /> Allow additional input columns to appear in the output</label>
-      <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow large scheduled CSV/TSV inputs up to 100 MiB</label>
-      {largeCsvInputs && <p>One local file or folder only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. Output remains limited to 20 MiB; inputs are limited to 100,000 rows, 200 columns, one million cells and 1 MiB of CSV headers. Memory requirements increase with input size; the worker is limited to 256 MiB and the vault needs 512 MiB of free space. Input is plaintext in memory and local pipes; the worker is not a security sandbox. Other formats retain their existing limits.</p>}
+      {!webMode && <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow large scheduled CSV/TSV inputs up to 100 MiB</label>}
+      {!webMode && largeCsvInputs && <p>One local file or folder only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. Output remains limited to 20 MiB; inputs are limited to 100,000 rows, 200 columns, one million cells and 1 MiB of CSV headers. Memory requirements increase with input size; the worker is limited to 256 MiB and the vault needs 512 MiB of free space. Input is plaintext in memory and local pipes; the worker is not a security sandbox. Other formats retain their existing limits.</p>}
       {templates.length > 0 && <label><input type="checkbox" checked={warnUnmatched} disabled={busy} onChange={event => setWarnUnmatched(event.target.checked)} /> Warn when saved joins contain rows with no matching key</label>}
       {!workflow.branch_graph && <div>
         <label>Output key for a change report (optional) <input value={incrementalKey} disabled={busy} onChange={event => setIncrementalKey(event.target.value)} /></label>
         <p>Each successful run keeps its full output and reports added, changed, removed and unchanged rows compared with the previous output for the same input. Keys must be unique and nonempty. Comparisons use cell text values, not workbook formatting or metadata; formula cells in the selected output sheet are unsupported. The encrypted comparison ledger supports up to 200 inputs and 10,000 rows total; removing a file from a folder is not reported as row deletion. A failed report pauses delivery for review.</p>
       </div>}
-      <label>Warn when a local input has not changed for this many hours (optional)
+      {!webMode && <label>Warn when a local input has not changed for this many hours (optional)
         <input type="number" min="1" max="8760" step="1" value={freshnessHours} disabled={busy} onChange={event => setFreshnessHours(event.target.value)} />
-      </label>
-      <p>Checks local file modification times and, for each folder, its newest supported file; empty or unavailable folders also alert. Vault inputs are not monitored. Checks happen only while this app is open and signed in; timestamps do not prove data completeness.</p>
+      </label>}
+      {!webMode && <p>Checks local file modification times and, for each folder, its newest supported file; empty or unavailable folders also alert. Vault inputs are not monitored. Checks happen only while this app is open and signed in; timestamps do not prove data completeness.</p>}
       </fieldset>
+      {!webMode && <>
       <fieldset className="workflow-schedule-group">
       <legend>4. Optional delivery</legend>
       <label><input type="checkbox" checked={delivery} disabled={busy} onChange={event => { setDelivery(event.target.checked); setConfirm(false) }} /> Also save a copy to a local folder</label>
@@ -807,6 +810,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {folderIdentity && <p>Volume: {folderIdentity.volume}; folder ID: {folderIdentity.file_id}. Verify these details before authorizing.</p>}
       </div>}
       </fieldset>
+      </>}
       <label><input type="checkbox" checked={confirmed} disabled={busy} onChange={event => setConfirm(event.target.checked ? confirmationContext : false)} /> I authorize automatic runs with these inputs, mappings and delivery settings.</label>
       <button disabled={busy || !confirmed} aria-describedby={busy || !confirmed ? 'workflow-schedule-save-help' : undefined} onClick={save}>Save automatic schedule</button>
       {(busy || !confirmed) && <p className="workflow-guidance" id="workflow-schedule-save-help">{busy ? 'An action is in progress.' : 'Review the settings and confirm authorization before saving.'}</p>}

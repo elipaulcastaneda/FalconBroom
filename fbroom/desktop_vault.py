@@ -2,6 +2,7 @@
 
 import contextlib
 import contextvars
+import base64
 import ctypes
 import hashlib
 import io
@@ -11,6 +12,7 @@ import shutil
 import struct
 import threading
 import time
+import tempfile
 import uuid
 from pathlib import Path
 
@@ -27,6 +29,7 @@ _HEADER_SIZE = len(_MAGIC) + 16 + 4 + 12 + 48
 _lock = threading.RLock()
 _root: Path | None = None
 _master_key: bytes | None = None
+_cloud_mode = False
 _workspace: contextvars.ContextVar[Path | None] = contextvars.ContextVar(
     "falconbroom_desktop_vault_workspace", default=None
 )
@@ -107,7 +110,7 @@ def _dpapi(data: bytes, decrypt: bool) -> bytes:
 
 def initialize(root: Path | str) -> None:
     """Load or create the DPAPI-protected vault key; never replace a lost key."""
-    global _root, _master_key
+    global _root, _master_key, _cloud_mode
     root = Path(root).resolve()
     if os.name != "nt":
         raise DesktopVaultError("Encrypted desktop storage is currently supported on Windows only")
@@ -138,6 +141,78 @@ def initialize(root: Path | str) -> None:
                 tmp.unlink(missing_ok=True)
         _root = root
         _master_key = key
+        _cloud_mode = False
+
+
+def initialize_cloud(root: Path | str, encryption_key: str | None = None) -> None:
+    """Initialize server-managed encrypted storage without changing the desktop vault."""
+    global _root, _master_key, _cloud_mode
+    root = Path(root).resolve()
+    key_text = encryption_key or os.environ.get("DATA_ENC_KEY")
+    key_file = os.environ.get("DATA_ENC_KEY_FILE")
+    if key_file and encryption_key is None:
+        key_path = Path(key_file)
+        if key_path.is_symlink() or not key_path.is_file():
+            raise DesktopVaultUnlockError("Cloud vault encryption key file is unavailable")
+        key_text = key_path.read_text(encoding="utf-8").strip()
+    if not key_text:
+        raise DesktopVaultUnlockError("Cloud vault encryption key is unavailable")
+    try:
+        raw_key = base64.urlsafe_b64decode(key_text.encode("ascii"))
+        if len(raw_key) != 32:
+            raise ValueError("Invalid Fernet key length")
+        key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=b"FalconBroom cloud vault v1",
+            info=b"server-side encrypted account data",
+        ).derive(raw_key)
+    except (UnicodeError, ValueError) as error:
+        raise DesktopVaultUnlockError("Cloud vault encryption key is invalid") from error
+
+    root.mkdir(parents=True, exist_ok=True)
+    vault_dir = root / ".vault"
+    if vault_dir.is_symlink():
+        raise DesktopVaultUnlockError("Cloud vault directory is redirected")
+    vault_dir.mkdir(mode=0o700, exist_ok=True)
+    marker = vault_dir / "cloud-vault-v1"
+    key_fingerprint = hashlib.sha256(key).hexdigest().encode("ascii")
+    with _lock:
+        if marker.is_symlink():
+            raise DesktopVaultUnlockError("Cloud vault key marker is redirected")
+        if marker.exists():
+            if marker.read_bytes() != key_fingerprint:
+                raise DesktopVaultUnlockError("Cloud vault key changed; existing encrypted data was left untouched")
+        else:
+            if any(root.rglob("*.fbenc")):
+                raise DesktopVaultUnlockError("Encrypted data exists without a cloud vault key marker")
+            with marker.open("xb") as file:
+                file.write(key_fingerprint)
+                file.flush()
+                os.fsync(file.fileno())
+            try:
+                marker.chmod(0o600)
+            except OSError:
+                logger.exception("Could not restrict cloud vault marker permissions")
+        _root = root
+        _master_key = key
+        _cloud_mode = True
+
+
+def is_cloud_enabled() -> bool:
+    return _cloud_mode
+
+
+def derive_key(purpose: str) -> bytes:
+    _, master_key = _require_initialized()
+    if not isinstance(purpose, str) or not purpose:
+        raise DesktopVaultError("A key purpose is required")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=("FalconBroom derived key v1:" + purpose).encode("utf-8"),
+    ).derive(master_key)
 
 
 def _require_initialized() -> tuple[Path, bytes]:
@@ -549,6 +624,30 @@ def _scratch_gate():
             msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _cloud_temp_root() -> Path:
+    root, _ = _require_initialized()
+    temp_root = root.parent / "temporary"
+    if temp_root.is_symlink():
+        raise DesktopVaultError("Cloud temporary directory is redirected")
+    temp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not temp_root.resolve().is_relative_to(root.parent):
+        raise DesktopVaultError("Cloud temporary directory is outside app data")
+    return temp_root
+
+
+def _remove_cloud_scratch(folder: Path) -> None:
+    temp_root = _cloud_temp_root()
+    folder = Path(folder)
+    if folder.parent != temp_root or not folder.name.startswith("fb-cloud-") or folder.is_symlink():
+        raise DesktopVaultError("Invalid cloud temporary workspace")
+    if not folder.resolve().is_relative_to(temp_root.resolve()):
+        raise DesktopVaultError("Cloud temporary workspace is redirected")
+    for path in folder.rglob("*"):
+        if path.is_symlink():
+            raise DesktopVaultError("Cloud temporary workspace contains a redirected path")
+    shutil.rmtree(folder)
+
+
 def _create_private_scratch(temp_root: Path) -> Path:
     from ctypes import wintypes
 
@@ -604,6 +703,14 @@ def _create_private_scratch(temp_root: Path) -> Path:
 
 
 def create_scratch():
+    if _cloud_mode:
+        folder = Path(tempfile.mkdtemp(prefix="fb-cloud-", dir=_cloud_temp_root()))
+        try:
+            folder.chmod(0o700)
+        except OSError:
+            shutil.rmtree(folder)
+            raise
+        return folder, None
     import msvcrt
 
     with _scratch_gate() as temp_root:
@@ -645,6 +752,9 @@ def _remove_scratch(folder: Path, lock_file) -> None:
 
 
 def release_scratch(folder: Path, lock_file) -> None:
+    if _cloud_mode:
+        _remove_cloud_scratch(folder)
+        return
     try:
         with _scratch_gate() as temp_root:
             if folder.parent != temp_root or not folder.name.startswith("fb-v2-") or folder.is_symlink():
@@ -661,6 +771,8 @@ def release_scratch(folder: Path, lock_file) -> None:
 
 
 def cleanup_abandoned_scratch() -> int:
+    if _cloud_mode:
+        return 0
     import msvcrt
 
     removed = 0

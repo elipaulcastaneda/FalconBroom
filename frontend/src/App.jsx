@@ -11,7 +11,7 @@ import tokenStore from './tokenStore'
 import { readAnalyticsConsent, saveAnalyticsConsent, shouldLoadAnalytics } from './analyticsConsent.mjs'
 import { fetchEncryptedZip } from './encryptedDownload.mjs'
 import { uploadRequest } from './uploadRequest.mjs'
-import { createDesktopWorkflowStore } from './desktopWorkflowStore.mjs'
+import { createAccountWorkflowStore } from './accountWorkflowStore.mjs'
 import { bindAccountFetch } from './accountBoundFetch.mjs'
 import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
@@ -113,7 +113,7 @@ function DownloadLink({ url, label, onError, request }){
   // end DownloadLink
 // Team collaboration is disabled while FalconBroom is limited to individual accounts.
 const TEAM_ENABLED = false
-const accountWorkflowEnabled = isDesktop && !window.__FALCONBROOM_REMOTE_ACTIVE && !isDeletionTestEnabled
+const accountWorkflowEnabled = !isDeletionTestEnabled
 const REMOTE_SERVICE_OPTIONS = [
   ['remote_backend', 'Remote processing backend', 'Allows a configured HTTPS backend to process files remotely.'],
   ['google_drive', 'Google Drive and Sheets', 'Allows Google Drive imports and supported Google data operations.'],
@@ -477,7 +477,7 @@ export default function App({ accountId }) {
   const [refreshingAuth, setRefreshingAuth] = useState(false)
   const [accountUser, setAccountUser] = useState(null)
   const authFetch = React.useMemo(
-    () => bindAccountFetch(authFetchBase, isDesktop && !window.__FALCONBROOM_REMOTE_ACTIVE ? accountUser?.id : null),
+    () => bindAccountFetch(authFetchBase, accountUser?.id),
     [accountUser?.id],
   )
   const [workflowOwner, setWorkflowOwner] = useState(() => (
@@ -573,7 +573,7 @@ export default function App({ accountId }) {
               ? `${result.schedule.workflow_name}: input freshness ${result.freshness_event === 'resolved' ? 'warning resolved' : 'warning; review automatic schedules'}`
               : `${result.schedule.workflow_name}: ${last?.status || result.schedule.state}${last?.message ? ` — ${last.message}` : ''}`)
             setScheduleRevision(value => value + 1)
-            if (shouldNotifyWorkflow(result)) {
+            if (isDesktop && shouldNotifyWorkflow(result)) {
               try {
                 await window.__TAURI_INTERNALS__.invoke('notify_workflow_attention')
                 if (active && workflowOwner === workflowAccount.current) setWorkflowNotificationError('')
@@ -623,7 +623,7 @@ export default function App({ accountId }) {
     let active = true
     setWorkflowOwner(null)
     setWorkflowStorageError('')
-    const store = createDesktopWorkflowStore(owner, BACKEND, authFetch, error => {
+    const store = createAccountWorkflowStore(owner, BACKEND, authFetch, error => {
       if (active) {
         console.error('Account workflow save failed', error)
         setWorkflowStorageError('Workflow saves are paused. Copy any unsaved changes and restart the app before continuing.')
@@ -4136,7 +4136,7 @@ export default function App({ accountId }) {
 
   function renderTab() {
     if (activeTab === "reusable_workflows" && accountWorkflowEnabled) {
-      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} />
+      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} webMode={!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)} />
     }
     if (activeTab === "source") {
       return (
