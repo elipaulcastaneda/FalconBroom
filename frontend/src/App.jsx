@@ -15,9 +15,8 @@ import { createDesktopWorkflowStore } from './desktopWorkflowStore.mjs'
 import { bindAccountFetch } from './accountBoundFetch.mjs'
 import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
-import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey } from './supabaseClient'
+import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey, passwordRecoveryTracker } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
-import { browserWorkflowStorageKey } from './workflowStorageKeys.mjs'
 import { authRedirectUrl } from './authRedirect.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
 
@@ -176,10 +175,7 @@ function loadUploadHistory(owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'history')
-      : !isDesktop ? browserWorkflowStorageKey('history', owner) : "falconbroom-upload-history"
-    if (!key) return []
-    const raw = window.localStorage.getItem(key)
+    const raw = window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'history') : "falconbroom-upload-history")
     if (!raw) return []
     const parsed = JSON.parse(raw)
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow history')
@@ -194,10 +190,7 @@ function loadUploadDrafts(owner) {
   try {
     if (accountWorkflowEnabled) return {}
     if (isDeletionTestEnabled && !owner) return {}
-    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts')
-      : !isDesktop ? browserWorkflowStorageKey('drafts', owner) : "falconbroom-upload-drafts"
-    if (!key) return {}
-    const parsed = JSON.parse(window.localStorage.getItem(key) || "{}")
+    const parsed = JSON.parse(window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts') : "falconbroom-upload-drafts") || "{}")
     if (isDeletionTestEnabled && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('Invalid test workflow drafts')
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
   } catch (error) {
@@ -210,9 +203,7 @@ function loadWorkflowCheckpoints(userId, owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints')
-      : !isDesktop ? browserWorkflowStorageKey('checkpoints', owner) : `falconbroom-workflow-checkpoints:${userId || "local"}`
-    if (!key) return []
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints') : `falconbroom-workflow-checkpoints:${userId || "local"}`
     const parsed = JSON.parse(window.localStorage.getItem(key) || "[]")
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow checkpoints')
     return Array.isArray(parsed) ? parsed : []
@@ -491,14 +482,6 @@ export default function App() {
   const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
   const [workflowNotificationError, setWorkflowNotificationError] = useState('')
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
-  useEffect(() => {
-    if (isDesktop || isDeletionTestEnabled) return
-    const owner = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
-    setWorkflowOwner(owner)
-    setUploadHistory(loadUploadHistory(owner))
-    setWorkflowCheckpoints(loadWorkflowCheckpoints(userId, owner))
-    setUploadsList([])
-  }, [accountUser?.id, userId])
   const schedulePassphrases = useRef({ owner: null, values: {} })
   if (schedulePassphrases.current.owner !== workflowAccount.current) {
     schedulePassphrases.current = { owner: workflowAccount.current, values: {} }
@@ -664,7 +647,7 @@ export default function App() {
   const [signupUsername, setSignupUsername] = useState('')
   const [signupEmail, setSignupEmail] = useState('')
   const [signupPassword, setSignupPassword] = useState('')
-  const [recoveryMode, setRecoveryMode] = useState(false)
+  const [recoveryMode, setRecoveryMode] = useState(!isDesktop && passwordRecoveryTracker.active)
   const [recoveryPassword, setRecoveryPassword] = useState('')
   const [signupRole, setSignupRole] = useState('member')
   const [adminUserIdInput, setAdminUserIdInput] = useState('')
@@ -819,7 +802,7 @@ export default function App() {
   const [treatAsMissing, setTreatAsMissing] = useState('')
   const [theme, setTheme] = useState(() => window.localStorage.getItem("falconbroom-theme") || "dark")
   const [railCollapsed, setRailCollapsed] = useState(() => window.localStorage.getItem("falconbroom-rail-collapsed") === "true")
-  const [activeTab, setActiveTab] = useState("source")
+  const [activeTab, setActiveTab] = useState(!isDesktop && passwordRecoveryTracker.active ? "settings" : "source")
   const [remoteServices, setRemoteServices] = useState(null)
   const [savedRemoteServices, setSavedRemoteServices] = useState(null)
   const [remoteServicesError, setRemoteServicesError] = useState('')
@@ -969,16 +952,11 @@ export default function App() {
       return
     }
     try {
-      if (!isDesktop && (!workflowOwner || workflowOwner !== workflowAccount.current)) {
-        throw new Error('Authenticated account is unavailable')
-      }
       return writeWorkflowData(() => {
         const next = change(readWorkflowData(kind))
         const key = isDeletionTestEnabled ? testWorkflowKey(workflowOwner, kind)
-          : !isDesktop ? browserWorkflowStorageKey(kind, workflowOwner)
-            : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
-              : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
-        if (!key) throw new Error('Authenticated account storage is unavailable')
+          : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
+            : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
         window.localStorage.setItem(key, JSON.stringify(next))
         updateDisplay(next)
       })
@@ -1905,17 +1883,13 @@ export default function App() {
   }
 
   useEffect(() => {
-    let sub = null
-    ;(async () => {
-      try {
-        const supabase = (await import('./supabaseClient')).default
-        const r = supabase.auth.onAuthStateChange((event) => {
-          if (event === 'PASSWORD_RECOVERY') { setRecoveryMode(true); setActiveTab('settings') }
-        })
-        sub = r && r.data && r.data.subscription
-      } catch (e) {}
-    })()
-    return () => { try { if (sub) sub.unsubscribe() } catch (e) {} }
+    const unsubscribe = passwordRecoveryTracker.subscribe(() => {
+      if (!isDesktop) {
+        setRecoveryMode(true)
+        setActiveTab('settings')
+      }
+    })
+    return unsubscribe
   }, [])
 
   async function doLogin() {

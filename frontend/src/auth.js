@@ -47,7 +47,7 @@ export function useAccountUser(){
     init()
 
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
-      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED'){
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'PASSWORD_RECOVERY'){
         // refresh remote mapping
         loadRemote()
       } else if (event === 'SIGNED_OUT'){

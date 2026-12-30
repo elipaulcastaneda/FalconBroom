@@ -1,5 +1,6 @@
 import { createClient } from '@supabase/supabase-js'
 import { credentialStorage, isDesktop } from './credentialStorage'
+import { createPasswordRecoveryTracker, isPasswordRecoveryCallback } from './authRecovery.mjs'
 
 // Secrets pasted into CI often carry stray quotes, spaces or newlines.
 const clean = (v) => String(v || '').trim().replace(/^["']|["']$/g, '').trim()
@@ -11,6 +12,9 @@ export const desktopAccountPublishableKey = isDesktop ? SUPABASE_ANON_KEY : null
 export const isDeletionTestProject = isDesktop && SUPABASE_URL.replace(/\/$/, '') === 'https://zthtkoekvxplppxanwiu.supabase.co'
 export const isDeletionTestEnabled = isDeletionTestProject && import.meta.env.VITE_FALCONBROOM_TEST_ACCOUNT_DELETION === '1'
 export const testDeletionPublishableKey = isDeletionTestProject ? SUPABASE_ANON_KEY : null
+export const passwordRecoveryTracker = createPasswordRecoveryTracker(
+  isPasswordRecoveryCallback(typeof window === 'undefined' ? null : window.location),
+)
 
 if (!supabaseConfigured) {
   console.warn('VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY is missing or invalid; sign-in is unavailable')
@@ -23,5 +27,9 @@ export const supabase = createClient(
   supabaseConfigured ? SUPABASE_ANON_KEY : 'not-configured',
   isDesktop ? { auth: { storage: credentialStorage } } : {},
 )
+
+supabase.auth.onAuthStateChange(event => {
+  if (event === 'PASSWORD_RECOVERY') passwordRecoveryTracker.activate()
+})
 
 export default supabase
