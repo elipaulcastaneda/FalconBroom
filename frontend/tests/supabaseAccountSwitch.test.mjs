@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { watchDesktopAccount } from '../src/desktopAccountSwitch.mjs'
+import { watchSupabaseAccount } from '../src/supabaseAccountSwitch.mjs'
 
-test('resets the desktop view when the signed-in account changes', () => {
+test('notifies on initial session and resets the view when the signed-in account changes', () => {
   let listener
   let unsubscribed = false
   const changes = []
-  const stop = watchDesktopAccount({
+  const stop = watchSupabaseAccount({
     onAuthStateChange(callback) {
       listener = callback
       return { data: { subscription: { unsubscribe() { unsubscribed = true } } } }
@@ -19,7 +19,7 @@ test('resets the desktop view when the signed-in account changes', () => {
   listener('SIGNED_IN', { user: { id: 'account-b' } })
   listener('SIGNED_OUT', null)
 
-  assert.deepEqual(changes, ['account-a', 'account-b', null])
+  assert.deepEqual(changes, [null, 'account-a', 'account-b', null])
   stop()
   assert.equal(unsubscribed, true)
 })

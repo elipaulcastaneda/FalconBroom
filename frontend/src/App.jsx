@@ -17,6 +17,7 @@ import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
 import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey, passwordRecoveryTracker } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
+import { browserWorkflowStorageKey } from './workflowStorageKeys.mjs'
 import { authRedirectUrl } from './authRedirect.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
 
@@ -175,7 +176,10 @@ function loadUploadHistory(owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const raw = window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'history') : "falconbroom-upload-history")
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'history')
+      : !isDesktop ? browserWorkflowStorageKey('history', owner) : 'falconbroom-upload-history'
+    if (!key) return []
+    const raw = window.localStorage.getItem(key)
     if (!raw) return []
     const parsed = JSON.parse(raw)
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow history')
@@ -190,7 +194,10 @@ function loadUploadDrafts(owner) {
   try {
     if (accountWorkflowEnabled) return {}
     if (isDeletionTestEnabled && !owner) return {}
-    const parsed = JSON.parse(window.localStorage.getItem(isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts') : "falconbroom-upload-drafts") || "{}")
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'drafts')
+      : !isDesktop ? browserWorkflowStorageKey('drafts', owner) : 'falconbroom-upload-drafts'
+    if (!key) return {}
+    const parsed = JSON.parse(window.localStorage.getItem(key) || "{}")
     if (isDeletionTestEnabled && (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) throw new Error('Invalid test workflow drafts')
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
   } catch (error) {
@@ -203,7 +210,10 @@ function loadWorkflowCheckpoints(userId, owner) {
   try {
     if (accountWorkflowEnabled) return []
     if (isDeletionTestEnabled && !owner) return []
-    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints') : `falconbroom-workflow-checkpoints:${userId || "local"}`
+    const key = isDeletionTestEnabled ? testWorkflowKey(owner, 'checkpoints')
+      : !isDesktop ? browserWorkflowStorageKey('checkpoints', owner)
+        : `falconbroom-workflow-checkpoints:${userId || "local"}`
+    if (!key) return []
     const parsed = JSON.parse(window.localStorage.getItem(key) || "[]")
     if (isDeletionTestEnabled && !Array.isArray(parsed)) throw new Error('Invalid test workflow checkpoints')
     return Array.isArray(parsed) ? parsed : []
@@ -286,7 +296,7 @@ function PreviewSide({ side, before, after, columns, limit, selectedCells, typeC
   )
 }
 
-export default function App() {
+export default function App({ accountId }) {
   const uploadInputRef = useRef(null)
   const recipeNameRef = useRef(null)
   const instructionRef = useRef(null)
@@ -427,11 +437,12 @@ export default function App() {
       addToast(window.__FALCONBROOM_REMOTE_WARNING + ' Using the local backend.', 'warn', 12000)
     }
   }, [])
-  const [uploadHistory, setUploadHistory] = useState(() => loadUploadHistory())
+  const [uploadHistory, setUploadHistory] = useState(() => loadUploadHistory(accountId))
   const [uploadsList, setUploadsList] = useState([])
   const [uploadExplanationsOpen, setUploadExplanationsOpen] = useState({})
   const [uploadExplanationsData, setUploadExplanationsData] = useState({})
   const [uploadsLoading, setUploadsLoading] = useState(false)
+  const [uploadsError, setUploadsError] = useState('')
   const [userId, setUserId] = useState(() => {
     try {
       let id = window.localStorage.getItem('falconbroom_user_id')
@@ -444,7 +455,7 @@ export default function App() {
       return null
     }
   })
-  const [workflowCheckpoints, setWorkflowCheckpoints] = useState(() => loadWorkflowCheckpoints(userId))
+  const [workflowCheckpoints, setWorkflowCheckpoints] = useState(() => loadWorkflowCheckpoints(userId, accountId))
   const [consent, setConsent] = useState(() => {
     try { return readAnalyticsConsent(window.localStorage) } catch (e) {
       console.warn('Failed to read analytics preference', e)
@@ -469,7 +480,9 @@ export default function App() {
     () => bindAccountFetch(authFetchBase, isDesktop && !window.__FALCONBROOM_REMOTE_ACTIVE ? accountUser?.id : null),
     [accountUser?.id],
   )
-  const [workflowOwner, setWorkflowOwner] = useState(null)
+  const [workflowOwner, setWorkflowOwner] = useState(() => (
+    !isDesktop && !isDeletionTestEnabled && typeof accountId === 'string' ? accountId.toLowerCase() : null
+  ))
   const workflowAccount = useRef(null)
   const desktopWorkflowStore = useRef(null)
   const [workflowStorageError, setWorkflowStorageError] = useState('')
@@ -955,8 +968,10 @@ export default function App() {
       return writeWorkflowData(() => {
         const next = change(readWorkflowData(kind))
         const key = isDeletionTestEnabled ? testWorkflowKey(workflowOwner, kind)
-          : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
-            : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
+          : !isDesktop ? browserWorkflowStorageKey(kind, workflowOwner)
+            : kind === 'checkpoints' ? `falconbroom-workflow-checkpoints:${userId || "local"}`
+              : kind === 'drafts' ? 'falconbroom-upload-drafts' : 'falconbroom-upload-history'
+        if (!key) throw new Error('Account storage is unavailable')
         window.localStorage.setItem(key, JSON.stringify(next))
         updateDisplay(next)
       })
@@ -2333,11 +2348,14 @@ export default function App() {
     setUploadsLoading(true)
     try {
       const res = await authFetch(`${BACKEND}/uploads`)
+      if (!res.ok) throw new Error(`Could not load account uploads (${res.status})`)
       const j = await res.json()
       setUploadsList(j.uploads || [])
-    } catch (e) {
-      // fallback to local history
-      setUploadsList(uploadHistory || [])
+      setUploadsError('')
+    } catch (error) {
+      console.error('Failed to load account uploads', error)
+      setUploadsList([])
+      setUploadsError("Could not load this account's uploads. Refresh to try again.")
     } finally {
       setUploadsLoading(false)
     }
@@ -2383,7 +2401,7 @@ export default function App() {
 
   React.useEffect(() => {
     if (!isDesktop || window.__FALCONBROOM_REMOTE_ACTIVE || workflowOwner) fetchUploads()
-  }, [workflowOwner])
+  }, [workflowOwner, accountUser?.id])
 
   React.useEffect(() => {
     if (activeTab !== "uploads" || !showCustomRevisions || !path) return
@@ -4647,6 +4665,7 @@ export default function App() {
               <button onClick={fetchUploads}>Refresh uploads</button>
               <button onClick={fetchDuplicates}>Find duplicates</button>
             </div>
+            {uploadsError && <div role="alert">{uploadsError}</div>}
             {uploadsLoading ? (
               <div style={{padding:12,display:'flex',alignItems:'center',gap:8}}>
                 <div>⏳</div>

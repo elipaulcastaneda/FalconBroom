@@ -1,6 +1,6 @@
 import React from "react"
 import { createRoot } from "react-dom/client"
-import { watchDesktopAccount } from "./desktopAccountSwitch.mjs"
+import { watchSupabaseAccount } from "./supabaseAccountSwitch.mjs"
 import { BACKEND, browserConfigError } from "./config"
 import "./styles.css"
 
@@ -53,13 +53,13 @@ window.addEventListener("error", (e) => {
   if (!rootEl.hasChildNodes()) showStartupError(e.error || e.message)
 })
 
-function DesktopAccountBoundary({ App, supabase, isDesktop }) {
-  const [accountId, setAccountId] = React.useState(null)
+function AuthenticatedAccountBoundary({ App, supabase }) {
+  const [account, setAccount] = React.useState({ ready: false, id: null })
   React.useEffect(() => {
-    if (!isDesktop) return
-    return watchDesktopAccount(supabase.auth, setAccountId)
-  }, [isDesktop, supabase])
-  return <App key={isDesktop ? accountId || "signed-out" : "web"} />
+    return watchSupabaseAccount(supabase.auth, id => setAccount({ ready: true, id }))
+  }, [supabase])
+  if (!account.ready) return <div role="status" style={{ padding: 24 }}>Loading account…</div>
+  return <App key={account.id || "signed-out"} accountId={account.id} />
 }
 
 // App is imported dynamically so an error while loading its modules is shown instead of a blank window.
@@ -81,7 +81,7 @@ Promise.all([import("./App"), import("./supabaseClient"), import("./credentialSt
     }
     createRoot(rootEl).render(
       <ErrorBoundary>
-        <DesktopAccountBoundary App={App} supabase={supabase} isDesktop={isDesktop} />
+        <AuthenticatedAccountBoundary App={App} supabase={supabase} />
       </ErrorBoundary>,
     )
   })
