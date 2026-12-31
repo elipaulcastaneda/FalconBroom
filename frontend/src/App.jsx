@@ -563,6 +563,10 @@ export default function App({ accountId }) {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ passphrases: schedulePassphrases.current.values }),
         })
+        if (response.status === 409) {
+          const conflict = await response.json()
+          if (conflict.detail === 'An automatic schedule check is already running') return
+        }
         if (!response.ok) throw new Error(`Could not check automatic schedules (${response.status})`)
         const result = await response.json()
         if (active && workflowOwner === workflowAccount.current) {

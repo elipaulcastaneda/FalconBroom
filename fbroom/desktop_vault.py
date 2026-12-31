@@ -23,6 +23,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 _MAGIC = b"FBVAULT2"
 _KEY_MAGIC = b"FBKEY1\0"
+_CLOUD_MIGRATION_MARKER = "cloud-data-migration-v1"
+_CLOUD_MIGRATION_MARKER_CONTENT = b"FalconBroom cloud data migration complete v1\n"
 _CHUNK_SIZE = 1024 * 1024
 _MAX_CIPHERTEXT_CHUNK = _CHUNK_SIZE + 16
 _HEADER_SIZE = len(_MAGIC) + 16 + 4 + 12 + 48
@@ -201,6 +203,52 @@ def initialize_cloud(root: Path | str, encryption_key: str | None = None) -> Non
 
 def is_cloud_enabled() -> bool:
     return _cloud_mode
+
+
+def cloud_migration_complete(root: Path | str | None = None) -> bool:
+    root_path = Path(root).resolve() if root is not None else _root
+    if root_path is None:
+        return False
+    vault_dir = root_path / ".vault"
+    marker = vault_dir / _CLOUD_MIGRATION_MARKER
+    if vault_dir.is_symlink() or marker.is_symlink():
+        raise DesktopVaultUnlockError("Cloud data migration marker is redirected")
+    if not marker.exists():
+        return False
+    if marker.read_bytes() != _CLOUD_MIGRATION_MARKER_CONTENT:
+        raise DesktopVaultUnlockError("Cloud data migration marker is invalid")
+    return True
+
+
+def mark_cloud_migration_complete() -> None:
+    root, _ = _require_initialized()
+    if not _cloud_mode:
+        raise DesktopVaultError("Cloud storage is not initialized")
+    vault_dir = root / ".vault"
+    marker = vault_dir / _CLOUD_MIGRATION_MARKER
+    if vault_dir.is_symlink() or marker.is_symlink():
+        raise DesktopVaultUnlockError("Cloud data migration marker is redirected")
+    if marker.exists():
+        if not cloud_migration_complete(root):
+            raise DesktopVaultUnlockError("Cloud data migration marker is invalid")
+        return
+    temporary = vault_dir / f".{_CLOUD_MIGRATION_MARKER}.{uuid.uuid4().hex}.tmp"
+    try:
+        with temporary.open("xb") as file:
+            file.write(_CLOUD_MIGRATION_MARKER_CONTENT)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            os.link(temporary, marker)
+        except FileExistsError:
+            if not cloud_migration_complete(root):
+                raise DesktopVaultUnlockError("Cloud data migration marker is invalid")
+        try:
+            marker.chmod(0o600)
+        except OSError:
+            logger.exception("Could not restrict cloud data migration marker permissions")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def derive_key(purpose: str) -> bytes:

@@ -118,6 +118,12 @@ def test_cloud_account_workflow_storage_is_encrypted_and_account_scoped(tmp_path
         json={"data": [{"title": "Account A private checkpoint"}], "revision": None},
     )
     assert saved.status_code == 200, saved.text
+    stale_write = client.put(
+        "/desktop/account-workflow/checkpoints",
+        headers=headers_a,
+        json={"data": [], "revision": None},
+    )
+    assert stale_write.status_code == 409
     assert client.get("/desktop/account-workflow/checkpoints", headers=headers_b).json()["data"] == []
     assert client.get("/desktop/account-workflow/checkpoints", headers=headers_a).json()["data"] == [
         {"title": "Account A private checkpoint"}
@@ -125,6 +131,16 @@ def test_cloud_account_workflow_storage_is_encrypted_and_account_scoped(tmp_path
     encrypted_files = list((Path("data") / "account_workflows").rglob("*.fbenc"))
     assert len(encrypted_files) == 1
     assert b"Account A private checkpoint" not in encrypted_files[0].read_bytes()
+
+
+def test_cloud_migration_gate_is_created_only_after_explicit_completion(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    _reset_vault(monkeypatch)
+    desktop_vault.initialize_cloud(root, _cloud_key())
+
+    assert not desktop_vault.cloud_migration_complete(root)
+    desktop_vault.mark_cloud_migration_complete()
+    assert desktop_vault.cloud_migration_complete(root)
 
 
 def test_cloud_upload_is_encrypted_and_owned_by_authenticated_account(tmp_path, monkeypatch):

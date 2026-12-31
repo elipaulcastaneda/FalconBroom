@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 from urllib.parse import quote
 import json
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import shutil
@@ -15,6 +15,7 @@ import zipfile
 from fastapi import FastAPI, File, HTTPException, UploadFile, Request, Response, WebSocket, WebSocketDisconnect
 import logging
 import os
+import stat
 from celery import Celery
 import threading
 import time
@@ -5816,14 +5817,59 @@ _automatic_tick_lock = threading.Lock()
 _automatic_freshness_cursor = 0
 
 
+class AutomaticScheduleBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def _automatic_tick_guard(*, blocking=False):
+    if not _automatic_tick_lock.acquire(blocking=blocking):
+        raise AutomaticScheduleBusy("An automatic schedule check is already running")
+    lock_fd = None
+    lock_module = None
+    try:
+        if desktop_vault.is_cloud_enabled() and os.name == "posix":
+            data_dir = Path("data")
+            vault_dir = data_dir / ".vault"
+            lock_path = vault_dir / ".automatic-schedules.lock"
+            if data_dir.is_symlink() or vault_dir.is_symlink() or lock_path.is_symlink():
+                raise desktop_vault.DesktopVaultError("Automatic schedule lock path is redirected")
+            if data_dir.resolve() != data_dir.absolute() or vault_dir.resolve() != vault_dir.absolute():
+                raise desktop_vault.DesktopVaultError("Automatic schedule lock path is redirected")
+            import fcntl
+
+            lock_module = fcntl
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            lock_fd = os.open(lock_path, flags, 0o600)
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                raise desktop_vault.DesktopVaultError("Automatic schedule lock is not a regular file")
+            try:
+                flock_flags = lock_module.LOCK_EX
+                if not blocking:
+                    flock_flags |= lock_module.LOCK_NB
+                lock_module.flock(lock_fd, flock_flags)
+            except BlockingIOError as error:
+                raise AutomaticScheduleBusy("An automatic schedule check is already running") from error
+        yield
+    finally:
+        try:
+            if lock_fd is not None:
+                try:
+                    if lock_module is not None:
+                        lock_module.flock(lock_fd, lock_module.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+        finally:
+            _automatic_tick_lock.release()
+
+
 @app.post("/desktop/reusable-workflows/automatic-schedules/tick")
 def run_due_automatic_workflow(request: Request, spec: Optional[AutomaticScheduleTickSpec] = None):
-    if not _automatic_tick_lock.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="An automatic schedule check is already running")
     try:
-        return _run_due_automatic_workflow(request, spec)
-    finally:
-        _automatic_tick_lock.release()
+        with _automatic_tick_guard():
+            return _run_due_automatic_workflow(request, spec)
+    except AutomaticScheduleBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticScheduleTickSpec] = None):
@@ -11434,25 +11480,29 @@ async def _startup_event():
         await asyncio.to_thread(_validate_essential_config)
         if os.environ.get("ENV", "").strip().lower() == "production" and not _is_local_desktop_mode():
             await asyncio.to_thread(desktop_vault.initialize_cloud, Path("data"))
-            migrated = await asyncio.to_thread(
-                desktop_vault.migrate_plaintext_files,
-                (
-                    Path(UPLOAD_DIR),
-                    Path(OUTPUTS_DIR),
-                    Path(RECIPES_DIR),
-                    Path(HISTORY_DIR),
-                    Path(INSPECTIONS_DIR),
-                    Path("data") / "account_workflows",
-                ),
-            )
-            if migrated:
-                logger.info("Encrypted %s existing cloud data files", migrated)
-        # ensure audit subsystem initialized and write a startup audit record
-        await asyncio.to_thread(_ensure_audit_initialized)
-        # validate consents/policies
-        await asyncio.to_thread(_ensure_consents)
-        # perform lightweight data migrations or validation
-        await asyncio.to_thread(_perform_data_migrations)
+
+        def _finish_startup_migrations():
+            with _automatic_tick_guard(blocking=True):
+                if desktop_vault.is_cloud_enabled():
+                    migrated = desktop_vault.migrate_plaintext_files(
+                        (
+                            Path(UPLOAD_DIR),
+                            Path(OUTPUTS_DIR),
+                            Path(RECIPES_DIR),
+                            Path(HISTORY_DIR),
+                            Path(INSPECTIONS_DIR),
+                            Path("data") / "account_workflows",
+                        ),
+                    )
+                    if migrated:
+                        logger.info("Encrypted %s existing cloud data files", migrated)
+                _ensure_audit_initialized()
+                _ensure_consents()
+                _perform_data_migrations()
+                if desktop_vault.is_cloud_enabled():
+                    desktop_vault.mark_cloud_migration_complete()
+
+        await asyncio.to_thread(_finish_startup_migrations)
     except Exception as e:
         logger.exception('Essential startup checks failed')
         # Fail-fast: re-raise to stop server from being marked ready

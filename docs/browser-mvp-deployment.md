@@ -127,14 +127,28 @@ Plaintext can exist briefly in server memory and request-scoped temporary
 storage during processing. Anyone who compromises the running API or has
 privileged access to the server can potentially access decrypted data.
 
-Browser schedules use uploaded account-owned inputs. Their due checks run
-only while the browser app is open and the user is signed in; a persistent
-worker is a separate deployment step. Given the current file-backed storage,
-that worker must run on the same Droplet and volume (for example, as a
-separately supervised process); a worker on App Platform cannot mount this
-volume. Local-file/folder and SQLite schedule inputs, local-folder delivery,
-Windows notifications and desktop-only encrypted ZIP downloads are
+Browser schedules use uploaded account-owned inputs. The repository includes
+a persistent worker (`python -m fbroom.workflow_worker`) for automatic checks
+when it is deployed as a separate private Docker container. It must use the
+same image, cloud-vault key, and mounted `/app/data` volume as the API. It has
+no public port and waits for the API's cloud data migration marker before
+processing schedules. The API and worker share a Linux file lock to prevent
+overlapping checks; the browser's periodic check can continue, and treats lock
+contention as a skipped poll. Follow
+[`production-update-runbook.md`](./production-update-runbook.md) to deploy and
+update both containers together. Do not run old and new worker images
+concurrently, and stop the worker before an API release that can migrate
+stored data. Local-file/folder and SQLite schedule inputs, local-folder
+delivery, Windows notifications and desktop-only encrypted ZIP downloads are
 unavailable in the browser.
+
+Replacing an API container does not itself delete account workflow records,
+checkpoints, drafts, history, or uploaded files: these are stored under the
+mounted volume and protected by the cloud vault. This relies on keeping the
+same volume mounted at `/app/data` and preserving the exact `DATA_ENC_KEY`.
+Optimistic revisions reject stale checkpoint/draft/history writes, but they
+are not a backup and cannot protect against volume replacement, key loss, or
+an unsafe migration. Take and verify volume snapshots before data migrations.
 
 ## Account isolation, recovery and deletion checks
 
