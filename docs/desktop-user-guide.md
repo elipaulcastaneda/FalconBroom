@@ -9,6 +9,9 @@ requires an internet connection. The app's interface and services may change.
 The navigation contains **Source**, **Uploads**, **Joins**, **Workflows** and
 **Settings**. Workflows is available in the account-isolated local desktop
 configuration, not with a configured remote backend. Team sharing is disabled.
+Browser-specific uploads, Save as, browser notifications and the optional
+Windows folder helper are described in the separate
+[browser user guide](browser-user-guide.md).
 
 ## Source
 

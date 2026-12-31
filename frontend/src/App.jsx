@@ -5628,7 +5628,7 @@ export default function App({ accountId }) {
         <div className="cmp-banner card" style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:12}}>
           <div>
             <strong>Privacy and analytics</strong>
-            <div style={{color:'var(--muted)'}}>FalconBroom stores sign-in and preferences on this device. Optional Google Analytics loads only if configured and allowed. You can change your choice in Settings.</div>
+            <div style={{color:'var(--muted)'}}>This browser stores session-related data and preferences. Files and workflow data you upload are sent to the FalconBroom account service for storage and processing. Optional Google Analytics loads only if configured and allowed. You can change your analytics choice in Settings.</div>
             <button onClick={() => { setActiveTab('settings'); setShowPrivacyNotice(true) }}>Read privacy notice (draft)</button>
           </div>
           <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>

@@ -1,6 +1,15 @@
-# Desktop security notes and release checklist
+# FalconBroom security notes and release checklist
 
-These notes were moved from the original README. They describe the current source revision, not a guarantee of functionality in an older published installer. Use synthetic or non-sensitive data in beta evaluation. See the [test-data policy](../PRIVACY.md) and [draft customer privacy notice](customer-privacy-notice-draft.md).
+These notes describe the current source revision, not a guarantee of functionality in an older published installer or a deployed browser service. Use synthetic or non-sensitive data in beta evaluation. See the [test-data policy](../PRIVACY.md), [draft customer privacy notice](customer-privacy-notice-draft.md), [browser user guide](browser-user-guide.md), and [local-folder helper guide](local-folder-helper.md).
+
+## Browser app and local helper
+
+- The browser app uploads explicitly selected supported files to the authenticated cloud API. Folder uploads are individual file copies and do not preserve hierarchy. Scheduled browser workflows use vault copies, not the originals on the user's computer.
+- Managed cloud data is encrypted at rest with the server-side vault key, but this is not end-to-end encryption. The running API and worker decrypt authorized data for processing; plaintext may exist in memory or temporary processing storage. Security depends on the deployed host, persistent volume, access controls, backups and key handling.
+- Browser ordinary downloads and Chrome **Save as…** create plaintext copies outside the vault. Encrypted ZIP downloads protect the archive only; filenames and sizes remain visible and extracted contents are plaintext.
+- Browser notifications are optional, generic and limited to an open, signed-in page. They do not use Web Push and do not arrive while Chrome is closed.
+- The optional Windows helper runs as the signed-in user and reads the selected local folders while that account is active and the computer is awake. It sends supported changed-file snapshots to the account vault. Its settings file contains selected folder paths and scan state; its device credential is stored in Windows Credential Manager. Loopback origin and Host checks reduce cross-site request risks but do not protect against malware running as the same user or compromise of the trusted site. Revocation pauses schedules but does not erase previously uploaded snapshots or outputs.
+- Test browser account isolation, uploads, downloads, notification permission, helper pairing/revocation, folder removal and queue execution with synthetic data before enabling production use. Production behavior cannot be established by source tests alone.
 
 ## Desktop behavior and limitations
 

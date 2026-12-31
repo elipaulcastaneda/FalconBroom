@@ -1,14 +1,16 @@
 # FalconBroom Privacy Notice (Draft)
 
-Last updated: December 27, 2026
+Last updated: December 31, 2026
 
 This draft is provided for review and has not been finalized.
 
-This notice describes the FalconBroom desktop application and the account and
-backend services it is configured to use. The standard desktop app processes
-files on your device. If you use a version connected to a remote FalconBroom
-backend, or a separate FalconBroom marketing website, data handling may differ;
-see **Remote services and the website** below.
+This notice describes the FalconBroom Windows desktop application, the browser
+app under `falconbroom.com/app`, and the account and backend services they use.
+The desktop app normally processes files on your device. The browser app sends
+files you choose to the authenticated FalconBroom account service for storage
+and processing. The separate marketing pages may have additional hosting,
+logging, cookie or analytics practices; see **Remote services and the website**
+below.
 
 FalconBroom is in beta. Please use synthetic or non-sensitive data. Do not
 upload sensitive information or information about other people or organizations
@@ -30,6 +32,21 @@ remote-service settings require HTTPS for a configured remote backend; older
 versions may permit unencrypted HTTP. Check the backend URL and your
 organization's configuration before uploading files.
 
+In the browser app, files you select are sent over HTTPS to the FalconBroom
+account API and stored in your account's cloud vault on server storage. The
+server encrypts managed data at rest, but this is not end-to-end encryption:
+authorized server processing decrypts data, and plaintext can exist temporarily
+in server memory or temporary processing storage. An uploaded file is a copy;
+FalconBroom does not edit or delete the original file on your computer.
+
+The browser can upload supported CSV, TSV and XLSX files selected individually
+or from a folder. Files are uploaded individually; the original folder structure
+is not retained. Browser schedules normally use the uploaded vault copies and
+do not monitor or refresh from the original files. If you separately install
+and pair the optional Windows local-folder helper, it can upload new snapshots
+of supported files in selected folders for scheduled processing; see the
+specific disclosure below.
+
 ### What information does FalconBroom collect?
 
 Depending on the features you use and the app configuration, FalconBroom may
@@ -39,6 +56,12 @@ process:
   needed to authenticate you.
 - Files you upload, including their contents and filenames, plus file metadata
   and profiling or inspection results. The contents depend on what you choose.
+- For the browser app, files selected for upload, account-owned workflow data
+  and outputs stored by the cloud API, and downloads you request. If you install
+  the optional local-folder helper, its paired device ID and name, registered
+  folder IDs and display names, schedule queue metadata, and snapshots it
+  uploads are also processed. The helper keeps selected folder paths and scan
+  state in a local settings file on that Windows user profile.
 - Your cleaning instructions, recipes, workflow settings, processing history,
   generated outputs, and, if you use connected workflows, queue and lineage
   records linking schedules, runs and selected outputs.
@@ -323,10 +346,10 @@ retrieve the file. The source provider may process connection and account
 information under its own terms. These integrations are not required for local
 file processing.
 
-This notice covers the FalconBroom app and its account-related services. A
-separate FalconBroom marketing website may have different hosting, logging,
-cookie, or analytics practices; consult the privacy notice provided on that
-website for those practices.
+The browser app under `/app` and its account-related API are covered by this
+notice. Separate FalconBroom marketing pages may have different hosting,
+logging, cookie or analytics practices; consult the notice provided on those
+pages for those practices.
 
 ## Data Sharing
 
@@ -344,25 +367,34 @@ organization's configuration before uploading confidential information.
 
 ## Retention and Deletion
 
-FalconBroom does not currently apply one fixed retention period to all local
-app data. Uploaded files and generated data may remain in the app's data
-directory until deleted. Deleting a saved upload removes that upload and
-attempts to remove its associated metadata; it does not necessarily remove
-related outputs, history, downloaded copies, backups, or synced copies.
+FalconBroom does not currently apply one fixed retention period to all local or
+cloud app data. Desktop files may remain in the app's local data directory;
+browser uploads and generated data may remain in the account vault on the API's
+server storage until deleted or otherwise cleaned up. Deleting a saved upload
+does not necessarily remove related workflow snapshots, outputs, history,
+downloaded copies, backups, helper uploads, or synced copies.
 
-Use **Uploads** to delete a saved upload, or **Clear local workspace** for the
-broader local cleanup described above. Neither deletes your Supabase account.
-Supabase and other providers may retain information under their own policies
-and retention processes. Contact us for questions about account-related
-information, support requests, or provider-held data.
+Use **Uploads** to delete a saved upload. Workflow snapshots, outputs, history
+and schedule records may need separate review and deletion. On the desktop,
+**Clear local workspace** performs the broader local cleanup described above;
+it does not delete cloud data. Browser sign-out, removing a helper, or
+uninstalling the helper does not delete cloud uploads, queued snapshots,
+outputs or history. Supabase and other providers may retain information under
+their own policies and retention processes. Contact us for questions about
+account-related information, support requests, or provider-held data.
 
 ## Cookies, Local Storage, and Analytics
 
-The desktop app stores preferences and session-related information locally.
-It uses the operating-system credential store where available, with an
-in-memory fallback if secure storage is unavailable. Older versions may have
-stored credentials or analytics cookies in webview storage or backups.
-This notice does not establish the tracking practices of the separate website.
+The desktop app stores preferences and session-related information locally. It
+uses the operating-system credential store where available, with an in-memory
+fallback if secure storage is unavailable. The browser app stores
+session-related information and preferences in browser-managed storage; its
+notification opt-in preference is stored locally for the signed-in account.
+Browser notification permission is also controlled by Chrome and can be
+changed in the browser's site settings. Optional Google Analytics loads in the
+browser app only if it is configured and you allow it. Desktop analytics does
+not load in the current desktop app. Older versions may have stored credentials
+or analytics data in webview storage or backups.
 
 ## Security
 
@@ -425,15 +457,16 @@ Other outputs, older consent records, audit data, temporary files, backups and e
 contain plaintext. File names and some operating-system or storage metadata
 may also remain visible. Processing can create plaintext temporary files or
 write plaintext before encrypting it, and deleted files are not securely erased.
-With the local Windows desktop backend, Source and Joins also offer optional
-password-protected encrypted ZIP downloads. We recommend this option for
-financial, healthcare and personal information after the app's safeguards are
-assessed; during beta, continue to use synthetic or non-sensitive data. Use a
-long, randomly generated passphrase and retain it safely: it cannot be recovered.
-ZIP member names and sizes remain visible, and extracted files are not protected
-by the archive. A compatible extraction tool such as 7-Zip may be needed.
-Ordinary downloads remain unencrypted by FalconBroom, and encrypted downloads
-are unavailable when using a remote backend.
+The local Windows desktop backend offers optional password-protected encrypted
+ZIP downloads in Source and Joins. The authenticated browser app also offers
+encrypted ZIP downloads for eligible account-owned outputs. Browser downloads
+use a passphrase of at least 20 characters. Use a strong passphrase and retain
+it separately; a lost passphrase cannot be recovered. ZIP filenames, member
+names and sizes remain visible, and extracted files are not protected by the
+archive. A compatible extraction tool such as 7-Zip may be needed. Ordinary
+downloads are not encrypted by FalconBroom. In the browser, **Save as** uses
+Chrome's user-selected file destination and saves an ordinary, decrypted copy
+there; the copy is outside the account vault and is not removed by FalconBroom.
 Abandoned lock-protected workspaces are removed on startup, but active
 workspaces, older untracked temporary files and other remnants may remain.
 In this source revision, Settings can export a passphrase-encrypted recovery
@@ -461,6 +494,54 @@ until uninstall completes.
 The app's security and storage configuration can differ when a remote
 backend is used. Do not upload sensitive data during the beta unless you have
 independently assessed the configuration and risks.
+
+### Browser app and optional Windows local-folder helper
+
+The browser app uses Supabase for sign-in and the FalconBroom API for account
+data and file processing. Under the current deployment design, the browser
+interface is served through Vercel and the file-backed API and workflow worker
+run on a DigitalOcean Droplet with persistent storage. The API stores managed
+account data encrypted at rest using a server-side key. The server and worker
+must decrypt authorized data to process it; encryption at rest does not prevent
+access by someone who compromises the running service, has privileged server
+access, or obtains the encryption key. The cloud service may retain uploads,
+workflow definitions and settings, checkpoints, schedules, run history,
+outputs, queue entries and related metadata on that storage. Correct retention,
+access controls, backups and key handling depend on the actual deployment.
+
+When you select a file or a folder's files in the browser, the selected
+supported files are transmitted individually to the API and stored as
+account-owned uploads. Folder hierarchy is not preserved. Scheduled workflows
+use the uploaded copies and do not read changing files on your computer.
+Output downloads are decrypted for your authenticated request. An ordinary
+download or Chrome **Save as** copy is a plaintext file outside FalconBroom's
+vault; encrypted ZIP downloads protect the archive with the passphrase you
+provide, but not its visible filenames, sizes, or files after extraction.
+
+Browser notifications are optional. If you enable them, the browser stores an
+account-scoped preference and Chrome asks for notification permission. The
+message is generic and does not include workflow names, paths or row values.
+These notifications are checked while the signed-in FalconBroom page is open;
+they do not use Web Push and are not delivered while Chrome is closed. Chrome
+and the operating system control whether notifications appear or remain in
+their notification history.
+
+The optional Windows local-folder helper is a separate program, not required
+for ordinary browser uploads or schedules. After you install and explicitly
+pair it, the helper runs as your signed-in Windows user, scans only the
+supported files directly inside folders you choose, and uploads changed file
+snapshots to your account vault. It does not scan subfolders. Its local
+settings file contains the selected folder paths and scan/retry state; the
+helper's separate device credential is stored in Windows Credential Manager.
+The server stores a hash of that credential plus device, folder-registration
+and schedule-queue metadata. Removing a folder or revoking the helper pauses
+dependent schedules, but does not automatically erase previously uploaded
+snapshots, outputs or history. Uninstalling the helper does not delete its
+local settings file or cloud data. Revoke the pairing and review/delete
+retained cloud data separately. The helper only runs while that Windows user
+is signed in and the computer is awake. Its loopback protections do not defend
+against malware already running as that user or compromise of the trusted
+FalconBroom website.
 
 ## Your Choices and Rights
 

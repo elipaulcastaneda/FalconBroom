@@ -1,7 +1,8 @@
 PRIVACY & TEST DATA POLICY
 
 Purpose
-- Explain how consent/PII in `data/` is handled for partner testing.
+- Explain how consent/PII in local `data/` and browser/cloud test workflows is
+  handled for partner testing.
 - Provide a retention policy and safe deletion steps.
 - Offer minimal partner-facing instructions and disclaimers.
 - This is a test-data policy, not the customer privacy notice. The desktop app's
@@ -9,6 +10,12 @@ Purpose
 
 Consent & PII
 - The `data/` folder may contain consent records, user profiles, uploads and other production-like artifacts.
+- Browser uploads, workflow records, helper snapshots and outputs are sent to
+  the configured account API and may remain on its persistent server volume.
+  At-rest encryption does not mean end-to-end encryption; the service decrypts
+  data for authorized processing. Use synthetic data for tests and review the
+  [customer privacy notice draft](docs/customer-privacy-notice-draft.md) and
+  [browser deployment guide](docs/browser-mvp-deployment.md).
 - On the updated Windows desktop app, managed uploads and their metadata,
   recipes, history, snapshots and supported outputs are encrypted using a key
   protected by the current Windows user profile. New inspections are protected;
@@ -55,11 +62,11 @@ How to delete test data
   necessarily the installed desktop app's data directory. It prompts for
   confirmation and suppresses some deletion errors; verify the result. It
   does not guarantee secure erasure or remove backups and other copies.
-- Automated Supabase account and cloud-data deletion is coming soon, but is
-  unavailable in the beta app. Email the contact in the draft notice and the
-  maintainer will promptly process your Supabase account and cloud-data
-  deletion request manually, as soon as reasonably possible, after verifying
-  your identity; local cleanup does not delete the Supabase account.
+- This test-data policy does not guarantee deletion from a hosted account
+  service. Use the account deletion controls only in a verified test
+  deployment, and inspect its completion status; local cleanup does not remove
+  hosted copies. For help or privacy requests, use the contact in the draft
+  notice and identify the account without sending passwords or file contents.
 
 Partner terms & disclaimers (minimal)
 - This repository snapshot is provided for limited testing only.

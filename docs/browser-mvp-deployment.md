@@ -1,7 +1,8 @@
 # Browser MVP deployment
 
-The browser build serves the existing sign-in, Source, Uploads and Joins
-experience under `/app`. It uses the same Supabase project as the desktop app.
+The browser build serves the sign-in, Source, Uploads, Joins and reusable
+Workflows experience under `/app`. It uses the same Supabase project as the
+desktop app.
 The desktop build remains `npm run build`; the browser build is `npm run
 build:web` and writes its files to `frontend/dist/app`.
 
@@ -138,17 +139,18 @@ contention as a skipped poll. Follow
 [`production-update-runbook.md`](./production-update-runbook.md) to deploy and
 update both containers together. Do not run old and new worker images
 concurrently, and stop the worker before an API release that can migrate
-stored data. Browser users can select CSV, TSV and XLSX files, including a folder's files,
+Browser users can select CSV, TSV and XLSX files, including a folder's files,
 and upload them individually into the account vault. Folder structure is not
 retained. Automatic schedules use those uploaded copies; they do not watch the
 original local files or refresh when those files change. Upload updated files
 to use newer inputs. Completed workflow outputs can be downloaded normally,
-saved through Chrome's user-initiated Save As picker, or downloaded as a
+saved through Chrome's user-initiated Save as picker, or downloaded as a
 passphrase-protected AES-256 encrypted ZIP. Encrypted ZIP downloads require a
 passphrase of at least 20 characters and are generated only for the
 authenticated account's owned output. Browser notifications are opt-in and
 generic; they work only while the signed-in page is open. Web Push and
-notifications while Chrome is closed are not configured.
+notifications while Chrome is closed are not configured. See the
+[`browser-user-guide.md`](./browser-user-guide.md) for user steps.
 
 For unattended monitoring of changing local folders, browser users may
 optionally install the separate Windows helper described in
@@ -198,9 +200,13 @@ isolated hosted-project verification. Do not use production accounts for the
 failure/retry test.
 
 The browser build does not enable Windows vault recovery, direct local-folder
-delivery, SQLite scheduling or Windows notifications. Verify browser uploads,
-schedule selections, downloads, encrypted ZIP ownership and notification
-permission with synthetic accounts and data before enabling production users.
-Test optional helper installation, pairing, folder removal, queueing,
-revocation and schedule execution on a non-production Windows account before
-enabling it for users.
+delivery, SQLite scheduling or Windows notifications. The separate Windows
+helper supports monitored folders by uploading snapshots; it does not provide
+direct local delivery. Verify browser uploads, schedule selections, downloads,
+encrypted ZIP ownership and notification permission with synthetic accounts
+and data before enabling production users. Test optional helper installation,
+pairing, folder removal, queueing, revocation and schedule execution on a
+non-production Windows account before enabling it for users. The privacy
+notice remains a draft; review the [security notes](security.md) and
+[customer privacy notice](customer-privacy-notice-draft.md) alongside this
+deployment guide.

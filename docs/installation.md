@@ -8,7 +8,7 @@ FalconBroom is available for Windows as proprietary pre-release software for per
 4. Run the installer only if you trust the publisher and the file. Follow the installer and application prompts.
 5. Evaluate the app using [synthetic sample data](../samples/demo/customers.csv), retain original files, and verify results.
 
-The installed beta may not contain newer source-branch features. The app may require online account verification and optional remote services. Do not use sensitive or regulated data for beta evaluation. See the [desktop user guide](desktop-user-guide.md) for the current Source, Uploads, Joins, Workflows and Settings tabs.
+The installed beta may not contain newer source-branch features. The app may require online account verification and optional remote services. Do not use sensitive or regulated data for beta evaluation. See the [desktop user guide](desktop-user-guide.md) for the Windows app. Browser-app usage and its separate Windows folder helper are documented in the [browser user guide](browser-user-guide.md) and [helper guide](local-folder-helper.md); these require the browser/API features to be deployed and are not installed by the desktop installer.
 
 To calculate a downloaded file's checksum in PowerShell, replace the example
 path with the actual installer path:
