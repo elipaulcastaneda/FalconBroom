@@ -172,6 +172,26 @@ def test_cloud_upload_is_encrypted_and_owned_by_authenticated_account(tmp_path, 
         fb._require_owned_file(str(source), {"id": "account-b"})
     assert error.value.status_code == 404
 
+    password = "test-cloud-encrypted-download-passphrase"
+    encrypted = client.post(
+        "/desktop/encrypted-download",
+        headers={"Authorization": "Bearer a"},
+        json={"path": str(source), "password": password},
+    )
+    assert encrypted.status_code == 200, encrypted.text
+    with pyzipper.AESZipFile(io.BytesIO(encrypted.content)) as archive:
+        archive.setpassword(password.encode("utf-8"))
+        assert archive.read("export.csv") == desktop_vault.read_bytes(source)
+    assert client.post(
+        "/desktop/encrypted-download",
+        headers={"Authorization": "Bearer b"},
+        json={"path": str(source), "password": password},
+    ).status_code == 404
+    assert client.post(
+        "/desktop/encrypted-download",
+        json={"path": str(source), "password": password},
+    ).status_code == 401
+
 
 @pytest.mark.skipif(os.name != "nt", reason="Desktop vault key protection uses Windows DPAPI")
 def test_owned_recipe_source_supports_encrypted_desktop_upload(tmp_path, monkeypatch):

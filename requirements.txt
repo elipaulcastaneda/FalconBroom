@@ -28,6 +28,7 @@ celery[redis]>=5.3
 redis>=4.5
 httpx>=0.26
 httpx2>=0.1
+keyring>=25.6,<26
 
 # Optional: encryption helpers for session file encryption
 cryptography>=41.0

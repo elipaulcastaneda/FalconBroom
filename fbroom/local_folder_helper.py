@@ -1,0 +1,570 @@
+"""Windows loopback helper that snapshots approved folders into the cloud vault."""
+
+import asyncio
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+import keyring
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from . import workflow_delivery_windows
+from .workflow_local_paths import MAX_BYTES, local_path, read_local_input
+
+
+logger = logging.getLogger("fbroom.local_folder_helper")
+PORT = 47652
+SERVICE_NAME = "FalconBroom Local Folder Helper"
+POLL_SECONDS = 15
+SETTLE_SECONDS = 60
+MAX_FILES = 1000
+INPUT_SUFFIXES = {".csv", ".tsv", ".xlsx"}
+ALLOWED_ORIGINS = {
+    value.strip().rstrip("/")
+    for value in os.environ.get(
+        "FALCONBROOM_HELPER_ALLOWED_ORIGINS",
+        "https://falconbroom.com",
+    ).split(",")
+    if value.strip()
+}
+
+
+def _config_path() -> Path:
+    root = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if not root:
+        root = str(Path.home() / ".local" / "share")
+    return Path(root) / "FalconBroom" / "LocalFolderHelper" / "settings.json"
+
+
+_CONFIG_PATH = _config_path()
+_CONFIG_LOCK = threading.RLock()
+_PAIR_CODE = f"{int.from_bytes(os.urandom(4), 'big') % 100000000:08d}"
+_PAIR_EXPIRES = time.time() + 600
+_PAIR_FAILURES = 0
+_LAST_ERROR = ""
+_stop = asyncio.Event()
+
+
+def _read_config() -> dict:
+    with _CONFIG_LOCK:
+        try:
+            value = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {"folders": [], "stability": {}, "seen": {}, "pending": {}}
+        except (OSError, ValueError) as error:
+            raise RuntimeError("Local helper settings are unavailable or invalid") from error
+        if not isinstance(value, dict):
+            raise RuntimeError("Local helper settings are invalid")
+        value.setdefault("folders", [])
+        value.setdefault("stability", {})
+        value.setdefault("seen", {})
+        value.setdefault("pending", {})
+        return value
+
+
+def _write_config(value: dict) -> None:
+    with _CONFIG_LOCK:
+        _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temporary = _CONFIG_PATH.with_name(f".{_CONFIG_PATH.name}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+            os.replace(temporary, _CONFIG_PATH)
+        finally:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _api_url(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("Enter a valid HTTPS API address")
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("The helper accepts only an absolute HTTPS API address")
+    if parsed.path not in ("", "/"):
+        raise ValueError("The API address must not include a path")
+    return value.rstrip("/")
+
+
+def _credential(device_id: str) -> str:
+    token = keyring.get_password(SERVICE_NAME, device_id)
+    if not token:
+        raise RuntimeError("The paired helper credential is missing from Windows Credential Manager")
+    return token
+
+
+def _headers(config: dict) -> dict[str, str]:
+    return {"Authorization": f"Bearer {_credential(config['device_id'])}"}
+
+
+def _choose_folder() -> str | None:
+    import tkinter
+    from tkinter import filedialog
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        selected = filedialog.askdirectory(parent=root, title="Choose a folder FalconBroom may monitor")
+        return selected or None
+    finally:
+        root.destroy()
+
+
+def _validated_folder(path_value: str, expected_identity: dict | None = None) -> tuple[Path, dict]:
+    path = local_path(path_value, directory=True)
+    try:
+        identity = workflow_delivery_windows.folder_identity(str(path))
+    except workflow_delivery_windows.DeliveryError as error:
+        raise ValueError(str(error)) from error
+    if expected_identity is not None and identity != expected_identity:
+        raise ValueError("The monitored folder changed identity; remove and add it again.")
+    return path, identity
+
+
+def _folder_entries(folder: Path) -> dict[str, tuple[Path, os.stat_result]]:
+    entries = {}
+    with os.scandir(folder) as contents:
+        for entry in contents:
+            path = Path(entry.path)
+            if path.suffix.lower() not in INPUT_SUFFIXES:
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                local_path(str(path), directory=False, suffixes=INPUT_SUFFIXES)
+            except (OSError, ValueError) as error:
+                raise ValueError("A monitored folder contains an unavailable or redirected input") from error
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            key = path.stem.casefold()
+            if key in entries:
+                raise ValueError(f"Folder contains ambiguous matching filenames for {path.stem}")
+            if info.st_size > MAX_BYTES:
+                raise ValueError(f"{path.name} exceeds the 20 MiB local-helper limit")
+            entries[key] = (path, info)
+            if len(entries) > MAX_FILES:
+                raise ValueError("A monitored folder contains more than 1000 supported files")
+    return entries
+
+
+class PairRequest(BaseModel):
+    pairing_code: str
+    api_url: str
+    access_token: str
+    account_id: str
+    device_name: str
+
+
+app = FastAPI(title="FalconBroom Local Folder Helper", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(ALLOWED_ORIGINS),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-FalconBroom-Local-Helper"],
+    max_age=300,
+)
+
+
+@app.middleware("http")
+async def localhost_access_controls(request: Request, call_next):
+    host = request.headers.get("host", "").lower()
+    client = request.client.host if request.client else ""
+    origin = request.headers.get("origin", "").rstrip("/")
+    try:
+        loopback = ipaddress.ip_address(client).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback or host not in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}:
+        return JSONResponse({"detail": "Loopback access only"}, status_code=403)
+    if origin not in ALLOWED_ORIGINS:
+        return JSONResponse({"detail": "Untrusted website origin"}, status_code=403)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@app.get("/v1/status")
+def status():
+    global _PAIR_CODE, _PAIR_EXPIRES, _PAIR_FAILURES
+    try:
+        config = _read_config()
+    except RuntimeError as error:
+        return JSONResponse({"running": True, "error": str(error)}, status_code=503)
+    paired = bool(config.get("device_id") and keyring.get_password(SERVICE_NAME, config["device_id"]))
+    if not paired and time.time() > _PAIR_EXPIRES:
+        _PAIR_CODE = f"{int.from_bytes(os.urandom(4), 'big') % 100000000:08d}"
+        _PAIR_EXPIRES = time.time() + 600
+        _PAIR_FAILURES = 0
+    return {
+        "running": True, "paired": paired, "device_id": config.get("device_id") if paired else None,
+        "pairing_code": _PAIR_CODE if not paired and time.time() < _PAIR_EXPIRES else None,
+        "pairing_expires_at": datetime.fromtimestamp(_PAIR_EXPIRES, timezone.utc).isoformat(),
+        "folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]],
+        "last_error": _LAST_ERROR or None,
+    }
+
+
+@app.post("/v1/pair")
+async def pair(spec: PairRequest):
+    global _PAIR_CODE, _PAIR_EXPIRES, _PAIR_FAILURES
+    if _PAIR_FAILURES >= 5 or time.time() > _PAIR_EXPIRES or not re.fullmatch(r"\d{8}", _PAIR_CODE):
+        raise HTTPException(status_code=429, detail="Pairing is unavailable. Restart the helper to generate a new code.")
+    if not re.fullmatch(r"\d{8}", spec.pairing_code) or not secrets.compare_digest(spec.pairing_code, _PAIR_CODE):
+        _PAIR_FAILURES += 1
+        raise HTTPException(status_code=401, detail="The pairing code is incorrect.")
+    config = _read_config()
+    if config.get("device_id"):
+        raise HTTPException(status_code=409, detail="This helper is already paired. Revoke it before pairing again.")
+    if not spec.access_token or len(spec.access_token) > 8192:
+        raise HTTPException(status_code=400, detail="Sign in to FalconBroom and retry pairing.")
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", spec.account_id):
+        raise HTTPException(status_code=400, detail="Could not identify the signed-in account.")
+    api = _api_url(spec.api_url)
+    if not spec.device_name.strip() or len(spec.device_name) > 100:
+        raise HTTPException(status_code=400, detail="Enter a device name of at most 100 characters.")
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            response = await client.post(
+                f"{api}/desktop/local-folder-helper/pair",
+                headers={
+                    "Authorization": f"Bearer {spec.access_token}",
+                    "X-FalconBroom-Expected-Account": spec.account_id,
+                    "Content-Type": "application/json",
+                },
+                json={"device_name": spec.device_name.strip()},
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not reach the FalconBroom account service") from error
+    if response.status_code == 401:
+        _PAIR_FAILURES += 1
+        raise HTTPException(status_code=401, detail="Your FalconBroom sign-in expired. Sign in again and retry.")
+    if not response.is_success:
+        detail = response.json().get("detail", "Pairing was rejected by the account service")
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    result = response.json()
+    try:
+        keyring.set_password(SERVICE_NAME, result["device_id"], result["device_token"])
+    except Exception as error:
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                await client.post(
+                    f"{api}/desktop/local-folder-helper/devices/{result['device_id']}/revoke",
+                    headers={"Authorization": f"Bearer {spec.access_token}",
+                             "X-FalconBroom-Expected-Account": spec.account_id},
+                )
+        except httpx.HTTPError:
+            logger.exception("Could not revoke a pairing whose credential could not be stored")
+        raise HTTPException(status_code=500, detail="Windows Credential Manager could not store the helper credential") from error
+    config.update({"api_url": api, "device_id": result["device_id"], "account_id": spec.account_id.lower()})
+    _write_config(config)
+    _PAIR_CODE = ""
+    _PAIR_EXPIRES = 0
+    return {"paired": True, "device_id": result["device_id"]}
+
+
+@app.get("/v1/folders")
+def folders():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding folders.")
+    return {"folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]]}
+
+
+@app.post("/v1/unpair")
+def unpair():
+    config = _read_config()
+    device_id = config.get("device_id")
+    if device_id:
+        try:
+            keyring.delete_password(SERVICE_NAME, device_id)
+        except keyring.errors.PasswordDeleteError:
+            pass
+    config.pop("device_id", None)
+    config.pop("api_url", None)
+    config.pop("account_id", None)
+    config["folders"] = []
+    config["stability"] = {}
+    config["pending"] = {}
+    config["seen"] = {}
+    _write_config(config)
+    return {"paired": False}
+
+
+@app.post("/v1/folders")
+async def add_folder():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding folders.")
+    selected = await asyncio.to_thread(_choose_folder)
+    if not selected:
+        return {"cancelled": True}
+    try:
+        folder, identity = _validated_folder(selected)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    folder_id = uuid4().hex
+    config["folders"].append({
+        "id": folder_id, "name": folder.name, "path": str(folder), "identity": identity,
+    })
+    _write_config(config)
+    await _register_folders(config)
+    return {"folder": {"id": folder_id, "name": folder.name}}
+
+
+@app.delete("/v1/folders/{folder_id}")
+async def remove_folder(folder_id: str):
+    config = _read_config()
+    if not re.fullmatch(r"[0-9a-f]{32}", folder_id):
+        raise HTTPException(status_code=404, detail="Monitored folder not found")
+    if not any(item["id"] == folder_id for item in config["folders"]):
+        raise HTTPException(status_code=404, detail="Monitored folder not found")
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before removing folders.")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.delete(
+                f"{config['api_url']}/desktop/local-folder-helper/folders/{folder_id}",
+                headers=_headers(config),
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not reach the FalconBroom account service") from error
+    if not response.is_success:
+        try:
+            detail = response.json().get("detail", "Could not remove this monitored folder")
+        except ValueError:
+            detail = "Could not remove this monitored folder"
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    paused = set(response.json().get("paused_schedules", []))
+    config["folders"] = [item for item in config["folders"] if item["id"] != folder_id]
+    config["stability"] = {
+        key: value for key, value in config["stability"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["seen"] = {
+        key: value for key, value in config["seen"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["pending"] = {
+        key: value for key, value in config["pending"].items()
+        if value.get("schedule_id") not in paused
+    }
+    _write_config(config)
+    return {"removed": True, "paused_schedules": sorted(paused)}
+
+
+async def _register_folders(config: dict) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.put(
+            f"{config['api_url']}/desktop/local-folder-helper/folders",
+            headers=_headers(config),
+            json={"folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]]},
+        )
+    if not response.is_success:
+        raise RuntimeError("Could not register monitored folders with the account service")
+
+
+async def _upload_snapshot(client: httpx.AsyncClient, config: dict, path: Path) -> str:
+    data = read_local_input(str(path))
+    response = await client.post(
+        f"{config['api_url']}/desktop/local-folder-helper/upload",
+        headers=_headers(config),
+        files={"file": (path.name, data, "application/octet-stream")},
+    )
+    if not response.is_success:
+        detail = response.json().get("detail", "")
+        raise RuntimeError(detail or "Could not upload a monitored input")
+    result = response.json()
+    return result["path"]
+
+
+async def _submit_pending(client: httpx.AsyncClient, config: dict, key: str, pending: dict) -> bool:
+    response = await client.post(
+        f"{config['api_url']}/desktop/local-folder-helper/schedules/{pending['schedule_id']}/snapshots",
+        headers=_headers(config),
+        json={
+            "key": pending["key"], "fingerprint": pending["fingerprint"],
+            "input_paths": pending["input_paths"], "input_names": pending["input_names"],
+        },
+    )
+    if response.status_code in (409, 429, 502, 503):
+        return False
+    if not response.is_success:
+        raise RuntimeError(response.json().get("detail", "Could not queue a monitored folder change"))
+    config["seen"][key] = {
+        "content_fingerprint": pending["fingerprint"],
+        "stat_fingerprint": pending["stat_fingerprint"],
+    }
+    config["pending"].pop(key, None)
+    _write_config(config)
+    return True
+
+
+async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: dict) -> None:
+    schedule_id = schedule["id"]
+    if schedule.get("state") != "active":
+        return
+    sources = sorted(schedule.get("sources", []), key=lambda source: source["input_index"])
+    if not sources:
+        return
+    folder_records = {item["id"]: item for item in config["folders"]}
+    entries_by_index = {}
+    for source in sources:
+        folder_record = folder_records.get(source["folder_id"])
+        if not folder_record:
+            raise RuntimeError("A scheduled folder is no longer configured in this helper")
+        folder, _ = _validated_folder(folder_record["path"], folder_record["identity"])
+        entries_by_index[int(source["input_index"])] = _folder_entries(folder)
+    if 0 not in entries_by_index:
+        raise RuntimeError("Local-folder schedules require a monitored main folder")
+
+    for pending_key, pending in list(config["pending"].items()):
+        if pending.get("schedule_id") == schedule_id:
+            if await _submit_pending(client, config, pending_key, pending):
+                continue
+            return
+
+    indexes = [int(source["input_index"]) for source in sources]
+    for key in sorted(entries_by_index[0]):
+        selected = []
+        for index in indexes:
+            entry = entries_by_index.get(index, {}).get(key)
+            if entry is None:
+                selected = []
+                break
+            selected.append((index, entry[0], entry[1]))
+        if not selected:
+            continue
+        stat_fingerprint = hashlib.sha256(
+            "\0".join(f"{index}:{path.name.casefold()}:{info.st_size}:{info.st_mtime_ns}"
+                      for index, path, info in selected).encode("utf-8")
+        ).hexdigest()
+        work_key = f"{schedule_id}:{key}"
+        previous = config["seen"].get(work_key)
+        if isinstance(previous, dict) and previous.get("stat_fingerprint") == stat_fingerprint:
+            continue
+        pending = config.get("stability", {}).get(work_key)
+        now = time.time()
+        if not pending or pending.get("stat_fingerprint") != stat_fingerprint:
+            config.setdefault("stability", {})[work_key] = {
+                "stat_fingerprint": stat_fingerprint, "first_seen": now,
+            }
+            _write_config(config)
+            continue
+        if now - pending["first_seen"] < SETTLE_SECONDS:
+            continue
+
+        content_hashes = []
+        for index, path, before in selected:
+            content = read_local_input(str(path))
+            after = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                raise RuntimeError(f"{path.name} changed while it was being scanned")
+            content_hashes.append(hashlib.sha256(
+                path.name.casefold().encode("utf-8") + b"\0" + content
+            ).hexdigest())
+        fingerprint = hashlib.sha256("\0".join(content_hashes).encode("ascii")).hexdigest()
+        if isinstance(previous, dict) and previous.get("content_fingerprint") == fingerprint:
+            config["seen"][work_key] = {
+                "content_fingerprint": fingerprint, "stat_fingerprint": stat_fingerprint,
+            }
+            config["stability"].pop(work_key, None)
+            _write_config(config)
+            continue
+        input_paths = {}
+        input_names = []
+        for index, path, _ in selected:
+            input_paths[str(index)] = await _upload_snapshot(client, config, path)
+            input_names.append(path.name)
+        pending_item = {
+            "schedule_id": schedule_id,
+            "key": hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest(),
+            "fingerprint": fingerprint,
+            "stat_fingerprint": stat_fingerprint, "input_paths": input_paths, "input_names": input_names,
+        }
+        config["pending"][work_key] = pending_item
+        _write_config(config)
+        await _submit_pending(client, config, work_key, pending_item)
+        config["stability"].pop(work_key, None)
+        _write_config(config)
+        return
+
+
+async def _sync_once() -> None:
+    config = _read_config()
+    if not config.get("device_id"):
+        return
+    await _register_folders(config)
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.get(
+            f"{config['api_url']}/desktop/local-folder-helper/schedules",
+            headers=_headers(config),
+        )
+        if not response.is_success:
+            raise RuntimeError("Could not load local-folder schedules")
+        for schedule in response.json().get("schedules", []):
+            await _process_schedule(client, config, schedule)
+
+
+async def _sync_loop() -> None:
+    global _LAST_ERROR
+    while not _stop.is_set():
+        try:
+            await _sync_once()
+            _LAST_ERROR = ""
+        except Exception as error:
+            _LAST_ERROR = str(error)
+            logger.exception("Local folder synchronization failed")
+        try:
+            await asyncio.wait_for(_stop.wait(), timeout=POLL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+
+
+@app.on_event("startup")
+async def start_background_sync():
+    _stop.clear()
+    app.state.sync_task = asyncio.create_task(_sync_loop())
+
+
+@app.on_event("shutdown")
+async def stop_background_sync():
+    _stop.set()
+    task = getattr(app.state, "sync_task", None)
+    if task:
+        await task
+
+
+def main() -> None:
+    log_path = _CONFIG_PATH.parent / "helper.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        filename=log_path,
+    )
+    if os.name != "nt":
+        raise SystemExit("The local folder helper currently supports Windows only.")
+    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="info", log_config=None, access_log=False)
+
+
+if __name__ == "__main__":
+    main()

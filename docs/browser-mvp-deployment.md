@@ -138,9 +138,24 @@ contention as a skipped poll. Follow
 [`production-update-runbook.md`](./production-update-runbook.md) to deploy and
 update both containers together. Do not run old and new worker images
 concurrently, and stop the worker before an API release that can migrate
-stored data. Local-file/folder and SQLite schedule inputs, local-folder
-delivery, Windows notifications and desktop-only encrypted ZIP downloads are
-unavailable in the browser.
+stored data. Browser users can select CSV, TSV and XLSX files, including a folder's files,
+and upload them individually into the account vault. Folder structure is not
+retained. Automatic schedules use those uploaded copies; they do not watch the
+original local files or refresh when those files change. Upload updated files
+to use newer inputs. Completed workflow outputs can be downloaded normally,
+saved through Chrome's user-initiated Save As picker, or downloaded as a
+passphrase-protected AES-256 encrypted ZIP. Encrypted ZIP downloads require a
+passphrase of at least 20 characters and are generated only for the
+authenticated account's owned output. Browser notifications are opt-in and
+generic; they work only while the signed-in page is open. Web Push and
+notifications while Chrome is closed are not configured.
+
+For unattended monitoring of changing local folders, browser users may
+optionally install the separate Windows helper described in
+[`local-folder-helper.md`](./local-folder-helper.md). It snapshots supported
+files to the account vault; the cloud worker runs those uploaded snapshots.
+This optional helper does not change the desktop app. SQLite schedule inputs,
+local-folder delivery and Windows notifications remain desktop-only.
 
 Replacing an API container does not itself delete account workflow records,
 checkpoints, drafts, history, or uploaded files: these are stored under the
@@ -182,7 +197,10 @@ service-role permissions or production volume work end to end. Review
 isolated hosted-project verification. Do not use production accounts for the
 failure/retry test.
 
-The browser build does not enable Windows vault recovery, local folder/SQLite
-scheduling or Windows notifications. Verify the browser workflow and cloud
-vault migration with synthetic accounts and data before enabling production
-users.
+The browser build does not enable Windows vault recovery, direct local-folder
+delivery, SQLite scheduling or Windows notifications. Verify browser uploads,
+schedule selections, downloads, encrypted ZIP ownership and notification
+permission with synthetic accounts and data before enabling production users.
+Test optional helper installation, pairing, folder removal, queueing,
+revocation and schedule execution on a non-production Windows account before
+enabling it for users.

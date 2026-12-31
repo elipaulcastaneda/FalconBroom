@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { BACKEND } from '../config'
 import { uploadRequest } from '../uploadRequest.mjs'
+import { saveResponseAsFile } from '../browserFileAccess.mjs'
 import WorkflowTestCases from './WorkflowTestCases'
 import AutomaticWorkflowSchedules from './AutomaticWorkflowSchedules'
 import BranchGraphEditor from './BranchGraphEditor'
@@ -281,7 +282,7 @@ function buildTransformStep(t) {
   throw new Error('Choose a transformation.')
 }
 
-export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases, webMode = false }) {
+export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases, webMode = false, browserMode = false, helperAccountId = '', browserNotificationsEnabled = false, browserNotificationError = '', onBrowserNotificationsChange }) {
   const [workflows, setWorkflows] = useState([])
   const [history, setHistory] = useState([])
   const [schedules, setSchedules] = useState([])
@@ -1051,6 +1052,15 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       await downloadEncrypted(branch || { path }, password, request)
     } catch (err) {
       setError(err.message)
+    }
+  }
+
+  async function saveOutputAs(url, filename) {
+    setError('')
+    try {
+      await saveResponseAsFile(request, url, filename)
+    } catch (err) {
+      if (err?.name !== 'AbortError') setError(err.message || String(err))
     }
   }
 
@@ -1953,7 +1963,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       <div className="workflow-export">
         <h3>Download options</h3>
         <p>{webMode ? 'Workflow outputs are stored encrypted at rest on the account service. Downloads are decrypted only for your authenticated request.' : 'These options apply to downloads below. Saving a local copy remains unencrypted.'}</p>
-        <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} />
+        <EncryptedExportOptions enabled={encrypted} setEnabled={setEncrypted} password={password} setPassword={setPassword} confirmation={confirmation} setConfirmation={setConfirmation} webMode={webMode} />
       </div>
       {!history.length && <p>No workflow runs yet.</p>}
       {history.map(run => <div className="history-item" id={`workflow-history-run-${run.id}`} key={run.id}>
@@ -2005,18 +2015,21 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         <div className="workflow-output-actions">
         {['completed', 'failed', 'blocked'].includes(run.status) && <button disabled={busy} onClick={() => deleteRun(run)}>Delete run and vault output</button>}
         {!webMode && run.status === 'completed' && run.output_path && <button disabled={busy} onClick={() => saveLocalOutput(run)}>Save unencrypted copy to a local folder</button>}
-        {run.status === 'completed' && run.output_path && (encrypted ? <button onClick={() => encryptedOutput(run.output_path)}>Download encrypted ZIP</button> : <DownloadLink
-          request={request}
-          url={`${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`}
-          label={run.output_path.toLowerCase().endsWith('.xlsx') ? 'Download XLSX' : 'Download CSV'}
-          onError={err => setError(err.message)}
-        />)}
+        {run.status === 'completed' && run.output_path && (encrypted ? <button onClick={() => encryptedOutput(run.output_path)}>Download encrypted ZIP</button> : <>
+          <DownloadLink request={request} url={`${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`}
+            label={run.output_path.toLowerCase().endsWith('.xlsx') ? 'Download XLSX' : 'Download CSV'}
+            onError={err => setError(err.message)} />
+          {webMode && <button onClick={() => saveOutputAs(`${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`, run.output_path.split(/[\\/]/).pop() || 'falconbroom-output.csv')}>Save as…</button>}
+        </>)}
         {run.status === 'completed' && run.output_manifest?.map(output => <div key={output.name}>
           <span>{output.name}: {output.rows} rows; columns: {output.columns.join(', ')}</span>
           {encrypted
             ? <button onClick={() => encryptedOutput(null, { run_id: run.id, output_name: output.name })}>Download {output.name} encrypted ZIP</button>
-            : <DownloadLink request={request} url={`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`}
-              label={`Download ${output.name} CSV`} onError={err => setError(err.message)} />}
+            : <>
+              <DownloadLink request={request} url={`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`}
+                label={`Download ${output.name} CSV`} onError={err => setError(err.message)} />
+              {webMode && <button onClick={() => saveOutputAs(`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`, `${output.name}.csv`)}>Save as…</button>}
+            </>}
         </div>)}
         </div>
       </div>)}
@@ -2072,6 +2085,9 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
         ...additionalJoins.map(stage => ({ path: stage.path, sheet: stage.sheetName }))]}
       mapping={mapping} request={request} jsonRequest={jsonRequest}
       revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh} history={history}
-      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} webMode={webMode} />
+      setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} webMode={webMode}
+      browserMode={browserMode} helperAccountId={helperAccountId}
+      browserNotificationsEnabled={browserNotificationsEnabled} browserNotificationError={browserNotificationError}
+      onBrowserNotificationsChange={onBrowserNotificationsChange} />
   </div>
 }

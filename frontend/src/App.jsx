@@ -11,6 +11,13 @@ import tokenStore from './tokenStore'
 import { readAnalyticsConsent, saveAnalyticsConsent, shouldLoadAnalytics } from './analyticsConsent.mjs'
 import { fetchEncryptedZip } from './encryptedDownload.mjs'
 import { uploadRequest } from './uploadRequest.mjs'
+import {
+  browserWorkflowNotificationsEnabled,
+  disableBrowserWorkflowNotifications,
+  enableBrowserWorkflowNotifications,
+  notifyWorkflowAttention,
+  workflowAttentionEvent,
+} from './browserNotifications.mjs'
 import { createAccountWorkflowStore } from './accountWorkflowStore.mjs'
 import { bindAccountFetch } from './accountBoundFetch.mjs'
 import { isDesktop } from './credentialStorage'
@@ -25,9 +32,9 @@ function BetaDataNotice() {
   return <p>Beta: use synthetic or non-sensitive data. Do not upload sensitive data or data belonging to other people or organizations until FalconBroom's safeguards have been assessed.</p>
 }
 
-function EncryptedExportOptions({ enabled, setEnabled, password, setPassword, confirmation, setConfirmation }) {
-  if (!isDesktop) return null
-  if (window.__FALCONBROOM_REMOTE_ACTIVE) return <p>Encrypted downloads are available only with the local desktop backend. Remote processing sends data to the configured server.</p>
+function EncryptedExportOptions({ enabled, setEnabled, password, setPassword, confirmation, setConfirmation, webMode = false }) {
+  if (!isDesktop && !webMode) return null
+  if (isDesktop && window.__FALCONBROOM_REMOTE_ACTIVE) return <p>Encrypted downloads are available only with the local desktop backend. Remote processing sends data to the configured server.</p>
   return <div>
     <label>
       <input type="checkbox" checked={enabled} onChange={event => {
@@ -46,8 +53,15 @@ function EncryptedExportOptions({ enabled, setEnabled, password, setPassword, co
 }
 
 async function downloadEncrypted(payload, password, request) {
-  if (!isDesktop || window.__FALCONBROOM_REMOTE_ACTIVE) throw new Error('Encrypted downloads require the local desktop backend.')
-  const blob = await fetchEncryptedZip(window.__FALCONBROOM_CONTROL_URL, payload, password, request)
+  if (isDesktop && window.__FALCONBROOM_REMOTE_ACTIVE) {
+    throw new Error('Encrypted downloads require the local desktop backend or authenticated browser account.')
+  }
+  const blob = await fetchEncryptedZip(
+    isDesktop ? window.__FALCONBROOM_CONTROL_URL : BACKEND,
+    payload,
+    password,
+    request,
+  )
   const url = URL.createObjectURL(blob)
   try {
     const link = document.createElement('a')
@@ -494,6 +508,7 @@ export default function App({ accountId }) {
   const [automaticScheduleError, setAutomaticScheduleError] = useState('')
   const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
   const [workflowNotificationError, setWorkflowNotificationError] = useState('')
+  const [browserNotificationsEnabled, setBrowserNotificationsEnabled] = useState(false)
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
   const schedulePassphrases = useRef({ owner: null, values: {} })
   if (schedulePassphrases.current.owner !== workflowAccount.current) {
@@ -505,6 +520,31 @@ export default function App({ accountId }) {
     if (value) schedulePassphrases.current.values[id] = value
     else delete schedulePassphrases.current.values[id]
   }
+  async function changeBrowserNotifications(enabled) {
+    if (!workflowOwner || workflowOwner !== workflowAccount.current) {
+      throw new Error('Sign in before changing browser notification settings.')
+    }
+    if (enabled) {
+      await enableBrowserWorkflowNotifications(workflowOwner)
+      setBrowserNotificationsEnabled(true)
+    } else {
+      disableBrowserWorkflowNotifications(workflowOwner)
+      setBrowserNotificationsEnabled(false)
+    }
+  }
+  useEffect(() => {
+    if (isDesktop || !workflowOwner || workflowOwner !== workflowAccount.current) {
+      setBrowserNotificationsEnabled(false)
+      return
+    }
+    try {
+      setBrowserNotificationsEnabled(browserWorkflowNotificationsEnabled(workflowOwner))
+      setWorkflowNotificationError('')
+    } catch (error) {
+      setBrowserNotificationsEnabled(false)
+      setWorkflowNotificationError(`Could not read browser notification preference: ${String(error.message || error)}`)
+    }
+  }, [workflowOwner])
   const [testDeletions, setTestDeletions] = useState([])
   const [browserRecoveryError, setBrowserRecoveryError] = useState('')
   const [browserDeletionPending, setBrowserDeletionPending] = useState(() => {
@@ -599,6 +639,44 @@ export default function App({ accountId }) {
     const timer = setInterval(runDueSchedules, 60000)
     return () => { active = false; clearInterval(timer) }
   }, [authFetch, workflowOwner])
+
+  useEffect(() => {
+    if (isDesktop || !accountWorkflowEnabled || !browserNotificationsEnabled
+        || !workflowOwner || workflowOwner !== workflowAccount.current) return
+    let active = true
+    let initialized = false
+    const seenEvents = new Map()
+    async function checkWorkflowNotifications() {
+      try {
+        const response = await authFetch(`${BACKEND}/desktop/reusable-workflows/automatic-schedules`)
+        if (!response.ok) throw new Error(`Could not check workflow notification events (${response.status})`)
+        const result = await response.json()
+        if (!Array.isArray(result.schedules)) throw new Error('Invalid workflow notification response')
+        if (!active || workflowOwner !== workflowAccount.current) return
+        const currentIds = new Set()
+        for (const schedule of result.schedules) {
+          currentIds.add(schedule.id)
+          const event = workflowAttentionEvent(schedule)
+          const previous = seenEvents.get(schedule.id)
+          if (initialized && event && event !== previous) {
+            notifyWorkflowAttention(schedule)
+          }
+          if (event) seenEvents.set(schedule.id, event)
+          else seenEvents.delete(schedule.id)
+        }
+        for (const scheduleId of seenEvents.keys()) {
+          if (!currentIds.has(scheduleId)) seenEvents.delete(scheduleId)
+        }
+        initialized = true
+        setWorkflowNotificationError('')
+      } catch (error) {
+        if (active) setWorkflowNotificationError(`Browser workflow notifications may be delayed: ${String(error.message || error)}`)
+      }
+    }
+    checkWorkflowNotifications()
+    const timer = setInterval(checkWorkflowNotifications, 60000)
+    return () => { active = false; clearInterval(timer) }
+  }, [authFetch, browserNotificationsEnabled, workflowOwner])
 
   useEffect(() => {
     if (window.__FALCONBROOM_INTERRUPTED_WORKFLOW_SAVE) {
@@ -4140,7 +4218,7 @@ export default function App({ accountId }) {
 
   function renderTab() {
     if (activeTab === "reusable_workflows" && accountWorkflowEnabled) {
-      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} webMode={!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)} />
+      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} webMode={!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)} browserMode={!isDesktop} helperAccountId={accountUser?.id} browserNotificationsEnabled={browserNotificationsEnabled} browserNotificationError={workflowNotificationError} onBrowserNotificationsChange={changeBrowserNotifications} />
     }
     if (activeTab === "source") {
       return (

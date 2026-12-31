@@ -2375,7 +2375,7 @@ def _file_access_user(request: Request):
     if _is_local_desktop_mode() and os.environ.get("ENV", "").strip().lower() != "production":
         return None
     user = _require_auth(request)
-    if not user.get("id"):
+    if not isinstance(user, dict) or not user.get("id"):
         raise HTTPException(status_code=401, detail="Authenticated user has no identifier")
     return user
 
@@ -2701,6 +2701,8 @@ class ReusableWorkflowAutomaticInputSpec(BaseModel):
     sample_path: Optional[str] = None
     folder_identity: Optional[dict[str, str]] = None
     table_name: Optional[str] = None
+    helper_device_id: Optional[str] = None
+    helper_folder_id: Optional[str] = None
 
 
 class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
@@ -2764,6 +2766,21 @@ class ReusableWorkflowCleanupSpec(BaseModel):
 
 class AutomaticScheduleTickSpec(BaseModel):
     passphrases: dict[str, str] = Field(default_factory=dict)
+
+
+class LocalFolderHelperPairSpec(BaseModel):
+    device_name: str
+
+
+class LocalFolderHelperFoldersSpec(BaseModel):
+    folders: list[dict[str, str]]
+
+
+class LocalFolderHelperSnapshotSpec(BaseModel):
+    key: str
+    fingerprint: str
+    input_paths: dict[str, str]
+    input_names: list[str]
 
 
 class AutomaticScheduleCalendarSpec(BaseModel):
@@ -4650,6 +4667,287 @@ def _automatic_schedule_record(schedule_id: str, user: dict):
     return path, record
 
 
+def _local_helper_record(device_id: str):
+    if not re.fullmatch(r"localhelper_[0-9a-f]{32}", device_id):
+        raise HTTPException(status_code=404, detail="Local helper not found")
+    path = RECIPES_DIR / f"{device_id}.json"
+    try:
+        record = _read_record(path)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail="Local helper not found") from error
+    if record.get("type") != "local_folder_helper":
+        raise HTTPException(status_code=404, detail="Local helper not found")
+    return path, record
+
+
+def _local_helper_auth(request: Request):
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+    authorization = request.headers.get("authorization", "")
+    scheme, _, credential = authorization.partition(" ")
+    prefix, separator, remainder = credential.partition(".")
+    device_id, separator2, secret = remainder.partition(".")
+    if (scheme.lower() != "bearer" or prefix != "fbh1" or not separator or not separator2
+            or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", secret)
+            or not re.fullmatch(r"localhelper_[0-9a-f]{32}", device_id)):
+        raise HTTPException(status_code=401, detail="Local helper authorization required")
+    path, record = _local_helper_record(device_id)
+    digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
+    if not secrets.compare_digest(digest, record.get("token_hash", "")):
+        raise HTTPException(status_code=401, detail="Local helper authorization required")
+    owner = record.get("owner")
+    if not isinstance(owner, dict) or not owner.get("user_id"):
+        raise HTTPException(status_code=401, detail="Local helper account is unavailable")
+    return path, record, {"id": str(owner["user_id"])}
+
+
+@app.post("/desktop/local-folder-helper/pair")
+def pair_local_folder_helper(spec: LocalFolderHelperPairSpec, request: Request):
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+    user = _reusable_workflow_user(request)
+    name = spec.device_name.strip()
+    if not name or len(name) > 100:
+        raise HTTPException(status_code=400, detail="Enter a device name of at most 100 characters")
+    account_devices = [
+        path for path in _record_files(RECIPES_DIR, "localhelper_*.json")
+        if _record_is_owned(_read_record(path), user)
+    ]
+    if len(account_devices) >= 10:
+        raise HTTPException(status_code=429, detail="This account already has the maximum number of paired helpers")
+    device_id = f"localhelper_{uuid4().hex}"
+    secret = secrets.token_urlsafe(32)
+    record = {
+        "id": device_id, "type": "local_folder_helper",
+        "owner": {"user_id": str(user["id"])}, "device_name": name,
+        "token_hash": hashlib.sha256(secret.encode("ascii")).hexdigest(),
+        "folders": [], "created_at": datetime.now(timezone.utc).isoformat(),
+        "last_seen_at": None,
+    }
+    try:
+        _write_record(RECIPES_DIR / f"{device_id}.json", record)
+    except (OSError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not save the local helper pairing")
+        raise HTTPException(status_code=500, detail="Could not securely pair this local helper") from error
+    return {"device_id": device_id, "device_token": f"fbh1.{device_id}.{secret}"}
+
+
+@app.get("/desktop/local-folder-helper/devices")
+def list_local_folder_helpers(request: Request):
+    user = _reusable_workflow_user(request)
+    devices = []
+    for path in _record_files(RECIPES_DIR, "localhelper_*.json"):
+        record = _read_record(path)
+        if record.get("type") == "local_folder_helper" and _record_is_owned(record, user):
+            devices.append({
+                "id": record["id"], "name": record.get("device_name", "Local helper"),
+                "created_at": record.get("created_at"), "last_seen_at": record.get("last_seen_at"),
+                "folders": record.get("folders", []),
+            })
+    return {"devices": sorted(devices, key=lambda item: item["created_at"] or "")}
+
+
+@app.post("/desktop/local-folder-helper/devices/{device_id}/revoke")
+def revoke_local_folder_helper(device_id: str, request: Request):
+    user = _reusable_workflow_user(request)
+    device_path, device = _local_helper_record(device_id)
+    if not _record_is_owned(device, user):
+        raise HTTPException(status_code=404, detail="Local helper not found")
+    with _automatic_tick_guard(blocking=True):
+        for schedule_path in _record_files(RECIPES_DIR, "workflowauto_*.json"):
+            schedule = _read_record(schedule_path)
+            helper = schedule.get("local_helper")
+            if (schedule.get("type") == "reusable_workflow_automatic_schedule"
+                    and _record_is_owned(schedule, user)
+                    and isinstance(helper, dict) and helper.get("device_id") == device_id):
+                schedule["state"] = "paused"
+                schedule["last_result"] = {
+                    "status": "local_helper_unpaired", "at": datetime.now(timezone.utc).isoformat(),
+                    "message": "The paired local helper was revoked. Create a new schedule after pairing another helper.",
+                }
+                _write_record(schedule_path, schedule)
+        _delete_record(device_path)
+    return {"revoked": True}
+
+
+@app.put("/desktop/local-folder-helper/folders")
+def register_local_helper_folders(spec: LocalFolderHelperFoldersSpec, request: Request):
+    path, record, _ = _local_helper_auth(request)
+    if len(spec.folders) > 1000:
+        raise HTTPException(status_code=413, detail="Too many local helper folders")
+    folders = []
+    seen = set()
+    for folder in spec.folders:
+        folder_id = folder.get("id", "")
+        name = folder.get("name", "").strip()
+        if (not re.fullmatch(r"[0-9a-f]{32}", folder_id) or not name or len(name) > 200
+                or folder_id in seen):
+            raise HTTPException(status_code=400, detail="Invalid local helper folder registration")
+        seen.add(folder_id)
+        folders.append({"id": folder_id, "name": name})
+    record["folders"] = folders
+    record["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+    _write_record(path, record)
+    return {"folders": folders}
+
+
+@app.delete("/desktop/local-folder-helper/folders/{folder_id}")
+def remove_local_helper_folder(folder_id: str, request: Request):
+    if not re.fullmatch(r"[0-9a-f]{32}", folder_id):
+        raise HTTPException(status_code=404, detail="Local helper folder not found")
+    try:
+        with _automatic_tick_guard():
+            device_path, device, user = _local_helper_auth(request)
+            if not any(folder.get("id") == folder_id for folder in device.get("folders", [])):
+                raise HTTPException(status_code=404, detail="Local helper folder not found")
+            device["folders"] = [
+                folder for folder in device.get("folders", []) if folder.get("id") != folder_id
+            ]
+            device["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+            _write_record(device_path, device)
+            paused_schedules = []
+            for schedule_path in _record_files(RECIPES_DIR, "workflowauto_*.json"):
+                schedule = _read_record(schedule_path)
+                helper = schedule.get("local_helper")
+                if (schedule.get("type") != "reusable_workflow_automatic_schedule"
+                        or not _record_is_owned(schedule, user)
+                        or not isinstance(helper, dict)
+                        or helper.get("device_id") != device["id"]
+                        or not any(source.get("folder_id") == folder_id
+                                   for source in helper.get("sources", []))):
+                    continue
+                schedule["state"] = "paused"
+                schedule["last_result"] = {
+                    "status": "local_helper_folder_removed",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "message": "A monitored folder was removed. Review the schedule and its queued inputs before resuming.",
+                }
+                _write_record(schedule_path, schedule)
+                paused_schedules.append(schedule["id"])
+            return {"removed": True, "paused_schedules": paused_schedules}
+    except AutomaticScheduleBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/desktop/local-folder-helper/schedules")
+def list_local_helper_schedules(request: Request):
+    device_path, device, user = _local_helper_auth(request)
+    device["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+    _write_record(device_path, device)
+    device_id = device["id"]
+    schedules = []
+    for record in _automatic_schedules(user):
+        helper = record.get("local_helper")
+        if isinstance(helper, dict) and helper.get("device_id") == device_id:
+            schedules.append({
+                "id": record["id"], "state": record["state"],
+                "sources": helper.get("sources", []),
+                "queued": len(record.get("helper_queue", [])),
+            })
+    return {"schedules": schedules}
+
+
+@app.post("/desktop/local-folder-helper/upload")
+async def upload_local_helper_file(request: Request, file: UploadFile = File(...)):
+    _, _, user = _local_helper_auth(request)
+    request.state.desktop_verified_user = user
+    return await _process_upload(request, file)
+
+
+@app.post("/desktop/local-folder-helper/schedules/{schedule_id}/snapshots")
+def enqueue_local_helper_snapshot(
+    schedule_id: str, spec: LocalFolderHelperSnapshotSpec, request: Request,
+):
+    try:
+        with _automatic_tick_guard():
+            return _enqueue_local_helper_snapshot(schedule_id, spec, request)
+    except AutomaticScheduleBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _enqueue_local_helper_snapshot(
+    schedule_id: str, spec: LocalFolderHelperSnapshotSpec, request: Request,
+):
+    _, device, user = _local_helper_auth(request)
+    if not re.fullmatch(r"[A-Za-z0-9_. -]{1,180}", spec.key):
+        raise HTTPException(status_code=400, detail="Invalid local folder input key")
+    if not re.fullmatch(r"[0-9a-f]{64}", spec.fingerprint):
+        raise HTTPException(status_code=400, detail="Invalid local folder snapshot fingerprint")
+    path, record = _automatic_schedule_record(schedule_id, user)
+    helper = record.get("local_helper")
+    if not isinstance(helper, dict) or helper.get("device_id") != device["id"]:
+        raise HTTPException(status_code=404, detail="Local-helper schedule not found")
+    if record.get("state") == "running":
+        raise HTTPException(status_code=409, detail="Wait for the current workflow run to finish")
+    sources = helper.get("sources", [])
+    expected_indexes = {str(item["input_index"]) for item in sources}
+    if set(spec.input_paths) != expected_indexes or len(spec.input_names) != len(sources):
+        raise HTTPException(status_code=400, detail="Snapshot does not match the configured local folders")
+    if any(
+        not isinstance(name, str) or not name or len(name) > 255
+        or Path(name).name != name or any(char in name for char in "\x00/\\")
+        for name in spec.input_names
+    ):
+        raise HTTPException(status_code=400, detail="Invalid local folder input filename")
+    snapshots = {}
+    for source in sources:
+        index = str(source["input_index"])
+        source_path = _require_owned_file(spec.input_paths[index], user, (UPLOAD_DIR,))
+        if source_path.suffix.lower() not in {".csv", ".tsv", ".xlsx"} or not desktop_vault.exists(source_path):
+            raise HTTPException(status_code=400, detail="A local folder snapshot is unavailable or unsupported")
+        snapshots[index] = str(source_path)
+    ledger = record.setdefault("helper_ledger", {})
+    if ledger.get(spec.key) == spec.fingerprint:
+        return {"queued": False, "duplicate": True, "count": len(record.get("helper_queue", []))}
+    queue = record.setdefault("helper_queue", [])
+    if len(queue) >= 1000:
+        raise HTTPException(status_code=429, detail="The local-folder workflow queue is full")
+    item_id = uuid4().hex
+    queue.append({
+        "id": item_id, "key": spec.key, "fingerprint": spec.fingerprint,
+        "snapshots": snapshots, "input_names": spec.input_names,
+        "created_at": datetime.now(timezone.utc).isoformat(), "attempts": 0,
+    })
+    ledger[spec.key] = spec.fingerprint
+    if len(ledger) > 2000:
+        for key in list(ledger)[:len(ledger) - 2000]:
+            ledger.pop(key, None)
+    _write_record(path, record)
+    return {"queued": True, "count": len(queue), "queue_id": item_id}
+
+
+@app.post("/desktop/reusable-workflows/automatic-schedules/{schedule_id}/local-folder-queue/{queue_id}/skip")
+def skip_local_folder_queue_item(
+    schedule_id: str, queue_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    try:
+        with _automatic_tick_guard():
+            return _skip_local_folder_queue_item(schedule_id, queue_id, spec, request)
+    except AutomaticScheduleBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+def _skip_local_folder_queue_item(
+    schedule_id: str, queue_id: str, spec: AutomaticSchedulePassphraseSpec, request: Request,
+):
+    user = _reusable_workflow_user(request)
+    path, record = _automatic_schedule_record(schedule_id, user)
+    if not spec.confirm:
+        raise HTTPException(status_code=400, detail="Confirm skipping this monitored folder input")
+    if record.get("state") == "running":
+        raise HTTPException(status_code=409, detail="Wait for the current workflow run to finish")
+    queue = record.get("helper_queue", [])
+    if not any(item.get("id") == queue_id for item in queue):
+        raise HTTPException(status_code=404, detail="Queued local-folder input not found")
+    record["helper_queue"] = [item for item in queue if item.get("id") != queue_id]
+    record["last_result"] = {
+        "status": "local_folder_input_skipped", "at": datetime.now(timezone.utc).isoformat(),
+        "message": "A monitored local-folder input set was skipped by the account owner.",
+    }
+    _write_record(path, record)
+    return {"schedule": _public_automatic_schedule(record)}
+
+
 def _automatic_schedules(user):
     records = []
     for path in _record_files(RECIPES_DIR, "workflowauto_*.json"):
@@ -4671,8 +4969,15 @@ def _public_automatic_schedule(record):
             "zip_passphrase", "folder_ledger", "folder_inflight", "reconciliation_ledger",
             "incremental_ledger", "connection_queue", "connection_dead_letters",
             "connection_receipts", "connection_inflight", "connection_outbox_runs",
+            "helper_queue", "helper_ledger", "helper_inflight",
         }},
         "folder_pending": {"name": inflight["name"], "run_id": inflight.get("run_id")} if inflight else None,
+        "local_folder_queue_count": len(record.get("helper_queue", [])),
+        "local_folder_queue": [
+            {"id": item["id"], "key": item["key"], "input_names": item["input_names"],
+             "created_at": item["created_at"], "attempts": item.get("attempts", 0)}
+            for item in record.get("helper_queue", [])
+        ],
         "connection_pending": [
             {"id": item["id"], "upstream_schedule_id": item["upstream_schedule_id"],
              "upstream_run_id": item["upstream_run_id"], "output_name": item.get("output_name"),
@@ -4809,6 +5114,8 @@ def connect_automatic_workflow_schedules(spec: AutomaticWorkflowConnectionSpec, 
         raise HTTPException(status_code=400, detail="Confirm the workflow connection")
     _, upstream = _automatic_schedule_record(spec.upstream_schedule_id, user)
     downstream_path, downstream = _automatic_schedule_record(spec.downstream_schedule_id, user)
+    if upstream.get("local_helper") or downstream.get("local_helper"):
+        raise HTTPException(status_code=400, detail="Local-folder helper schedules cannot be connected to another workflow")
     if upstream["state"] != "active" or downstream["state"] != "active":
         raise HTTPException(status_code=409, detail="Both schedules must be active before connecting them")
     if downstream.get("connection_from"):
@@ -5517,11 +5824,13 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         raise HTTPException(status_code=400, detail="Choose a valid output key for a non-branched workflow")
     created = []
     folder_identity = None
+    helper_sources = []
+    helper_device_id = None
     try:
         if any(item["kind"] == "folder" for item in inputs) and inputs[0]["kind"] != "folder":
             raise HTTPException(status_code=400, detail="Choose a main input folder when a join input uses a folder")
         validation_inputs = []
-        for item in inputs:
+        for index, item in enumerate(inputs):
             if item["kind"] == "sqlite" and (not item.get("table_name") or item.get("sheet_name")):
                 raise HTTPException(status_code=400, detail="Choose a SQLite table without a worksheet name")
             if item["kind"] == "folder":
@@ -5531,8 +5840,28 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
                 if not item.get("sample_path"):
                     raise HTTPException(status_code=400, detail="Upload a sample for each folder input")
                 validation_inputs.append({**item, "kind": "vault", "path": item["sample_path"]})
+            elif item["kind"] == "helper_folder":
+                if not item.get("sample_path") or not item.get("helper_device_id") or not item.get("helper_folder_id"):
+                    raise HTTPException(status_code=400, detail="Choose a paired local folder and upload a sample input")
+                device_path, device = _local_helper_record(item["helper_device_id"])
+                if not _record_is_owned(device, user):
+                    raise HTTPException(status_code=404, detail="Local helper not found")
+                folder = next((folder for folder in device.get("folders", [])
+                               if folder.get("id") == item["helper_folder_id"]), None)
+                if not folder:
+                    raise HTTPException(status_code=400, detail="Choose a folder registered by the paired local helper")
+                if helper_device_id is not None and helper_device_id != device["id"]:
+                    raise HTTPException(status_code=400, detail="All monitored folders in one schedule must use the same helper")
+                helper_device_id = device["id"]
+                helper_sources.append({
+                    "input_index": index, "folder_id": folder["id"], "name": folder["name"],
+                })
+                inputs[index] = {**item, "kind": "vault", "path": item["sample_path"]}
+                validation_inputs.append(inputs[index])
             else:
                 validation_inputs.append(item)
+        if helper_sources and len(helper_sources) != len(inputs):
+            raise HTTPException(status_code=400, detail="All inputs in a local-folder schedule must use folders from its paired helper")
         if spec.output_folder:
             folder_identity = workflow_schedule_files.folder_identity(spec.output_folder)
             if not spec.output_folder_identity or folder_identity != spec.output_folder_identity:
@@ -5588,6 +5917,10 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         record["calendar"] = spec.calendar
     if any(item["kind"] == "folder" for item in inputs):
         record["folder_ledger"] = {}
+    if helper_sources:
+        record["local_helper"] = {"device_id": helper_device_id, "sources": helper_sources}
+        record["helper_queue"] = []
+        record["helper_ledger"] = {}
     record["connection_queue"] = []
     record["connection_receipts"] = {}
     if workflow.get("branch_graph"):
@@ -5947,6 +6280,58 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                                 }
                                 _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
                                 return {"schedule": _public_automatic_schedule(interrupted)}
+        helper_inflight = interrupted.get("helper_inflight")
+        if helper_inflight:
+            helper_run_id = helper_inflight.get("run_id")
+            if helper_run_id is None:
+                interrupted.pop("helper_inflight", None)
+                interrupted["state"] = "active"
+                interrupted["last_result"] = {
+                    "status": "recovered", "at": now.isoformat(),
+                    "message": "A local-folder input was interrupted before execution; it remains queued for retry.",
+                }
+                _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                return {"schedule": _public_automatic_schedule(interrupted)}
+            if re.fullmatch(r"workflowrun_[0-9a-f]{32}", str(helper_run_id)):
+                helper_run_path = HISTORY_DIR / f"{helper_run_id}.json"
+                if desktop_vault.exists(helper_run_path):
+                    helper_run = _read_record(helper_run_path)
+                    output_path = (
+                        OUTPUTS_DIR / f"{helper_run_id}.branchpack"
+                        if helper_run.get("output_manifest") else Path(helper_run.get("output_path", ""))
+                    )
+                    allowed_outputs = {
+                        OUTPUTS_DIR / f"{helper_run_id}{suffix}"
+                        for suffix in (".csv", ".xlsx", ".branchpack")
+                    }
+                    output_hash = helper_run.get("output_sha256")
+                    if (
+                        helper_run.get("type") == "reusable_workflow_run"
+                        and helper_run.get("status") == "completed"
+                        and helper_run.get("automatic_schedule_id") == interrupted["id"]
+                        and _record_is_owned(helper_run, user)
+                        and output_path in allowed_outputs
+                        and desktop_vault.exists(output_path)
+                        and isinstance(output_hash, str)
+                        and re.fullmatch(r"[0-9a-f]{64}", output_hash)
+                        and secrets.compare_digest(
+                            hashlib.sha256(desktop_vault.read_bytes(output_path)).hexdigest(),
+                            output_hash,
+                        )
+                    ):
+                        interrupted["helper_queue"] = [
+                            item for item in interrupted.get("helper_queue", [])
+                            if item.get("id") != helper_inflight.get("queue_id")
+                        ]
+                        interrupted.pop("helper_inflight", None)
+                        interrupted["state"] = "active"
+                        interrupted["next_due"] = _automatic_next_due(interrupted, now)
+                        interrupted["last_result"] = {
+                            "status": "recovered", "at": now.isoformat(), "run_id": helper_run_id,
+                            "message": "The completed local-folder workflow output was verified; the input was not repeated.",
+                        }
+                        _write_record(RECIPES_DIR / f"{interrupted['id']}.json", interrupted)
+                        return {"schedule": _public_automatic_schedule(interrupted)}
         interrupted["state"] = "paused"
         interrupted["last_result"] = {
             "status": "interrupted", "at": now.isoformat(),
@@ -5978,6 +6363,12 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         return {"schedule": None}
     path = RECIPES_DIR / f"{record['id']}.json"
     record["last_checked"] = now.isoformat()
+    helper_item = (record.get("helper_queue") or [None])[0] if record.get("local_helper") else None
+    if record.get("local_helper") and helper_item is None:
+        record["next_due"] = _automatic_next_due(record, now)
+        record["last_result"] = {"status": "no_changes", "at": now.isoformat()}
+        _write_record(path, record)
+        return {"schedule": _public_automatic_schedule(record)}
     if record.get("output_folder"):
         try:
             identity = workflow_schedule_files.folder_identity(record["output_folder"])
@@ -6002,6 +6393,11 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         return {"schedule": _public_automatic_schedule(record)}
     record["state"] = "running"
     record["last_started"] = now.isoformat()
+    if helper_item:
+        helper_item["attempts"] = helper_item.get("attempts", 0) + 1
+        record["helper_inflight"] = {
+            "queue_id": helper_item["id"], "fingerprint": helper_item["fingerprint"], "run_id": None,
+        }
     connection_item = (record.get("connection_queue") or [None])[0]
     if connection_item:
         connection_item["attempts"] = connection_item.get("attempts", 0) + 1
@@ -6034,6 +6430,15 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                 "connection_id": connection_item["connection_id"], "upstream_run_id": connection_item["upstream_run_id"],
             })
             inputs[0] = {**inputs[0], "kind": "vault", "path": str(snapshot), "sheet_name": None}
+        if helper_item:
+            for index, snapshot_path in helper_item["snapshots"].items():
+                input_index = int(index)
+                if input_index < 0 or input_index >= len(inputs):
+                    raise HTTPException(status_code=409, detail="The local-folder queue no longer matches this schedule")
+                inputs[input_index] = {
+                    **inputs[input_index], "kind": "vault", "path": snapshot_path,
+                    "sheet_name": None,
+                }
         large_csv = record.get("large_csv_inputs") is True
         if large_csv:
             try:
@@ -6111,6 +6516,9 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         if candidate:
             scheduled_review["automatic_input_names"] = [Path(name).name for name in candidate["names"]]
             record["folder_inflight"]["run_id"] = scheduled_review["run_id"]
+            _write_record(path, record)
+        if helper_item:
+            record["helper_inflight"]["run_id"] = scheduled_review["run_id"]
             _write_record(path, record)
         response = run_reusable_workflow(workflow["id"], ReusableWorkflowRunSpec(
             review_token=jwt.encode(scheduled_review, _reusable_workflow_key(), algorithm="HS256"),
@@ -6192,6 +6600,12 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
             if connection_item:
                 connection_item["last_error"] = record["last_result"]["message"]
         else:
+            if helper_item:
+                record["helper_queue"] = [
+                    item for item in record.get("helper_queue", [])
+                    if item.get("id") != helper_item["id"]
+                ]
+                record.pop("helper_inflight", None)
             if candidate:
                 record["folder_ledger"][candidate["key"]] = candidate["signature"]
                 _write_record(path, record)
@@ -6245,6 +6659,8 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
         record["last_result"] = {"status": "failed", "at": datetime.now(timezone.utc).isoformat(), "message": message}
         if connection_item:
             connection_item["last_error"] = message
+    if helper_item and record.get("state") != "running":
+        record.pop("helper_inflight", None)
     if candidate and record["state"] == "active":
         record.pop("folder_inflight", None)
         record.pop("folder_retry_key", None)
@@ -6961,9 +7377,12 @@ def _valid_encrypted_zip_password(password):
 
 @app.post("/desktop/encrypted-download")
 def encrypted_download(spec: EncryptedDownloadSpec, request: Request):
-    if not remote_services.desktop_mode() or not desktop_vault.is_initialized():
-        raise HTTPException(status_code=404, detail="Encrypted downloads require the local desktop backend")
+    cloud_account_mode = desktop_vault.is_cloud_enabled() and not _is_local_desktop_mode()
+    if not desktop_vault.is_initialized() or not (remote_services.desktop_mode() or cloud_account_mode):
+        raise HTTPException(status_code=404, detail="Encrypted downloads are unavailable for this backend")
     user = _file_access_user(request)
+    if cloud_account_mode and not user:
+        raise HTTPException(status_code=401, detail="Authenticated account required")
     if not _valid_encrypted_zip_password(spec.password):
         raise HTTPException(status_code=400, detail="Use a passphrase of at least 20 characters")
     if (spec.run_id is None) != (spec.output_name is None) or sum(
