@@ -291,10 +291,12 @@ docker exec falconbroom-api sh -lc \
   'test -f /app/data/.vault/cloud-vault-v1 && echo cloud-vault-marker=present || echo cloud-vault-marker=absent'
 docker exec falconbroom-api sh -lc \
   'test -f /app/data/.vault/cloud-data-migration-v1 && echo cloud-data-migration=complete || echo cloud-data-migration=incomplete'
-curl -fsS http://127.0.0.1:8080/ready
+curl -fsS https://<your-api-host>/ready
 ```
 
-Check the public HTTPS health endpoint:
+Expect `{"ready":true}`. Production enforces HTTPS, so a direct HTTP request to
+`127.0.0.1:8080/ready` returns HTTP 400 even when the API is healthy. Also check
+the public HTTPS health endpoint:
 
 ```bash
 curl -i https://<your-api-host>/health
