@@ -7,7 +7,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import workflow_delivery_windows, workflow_schedule_files
+from . import strict_workflow, workflow_delivery_windows, workflow_schedule_files
 
 
 MAX_FILES = 1000
@@ -17,6 +17,20 @@ SETTLE_SECONDS = 60
 
 class FolderWaiting(workflow_schedule_files.ScheduleFileError):
     pass
+
+
+def _check_scan_size(total, allow_large_csv, resource_check):
+    if allow_large_csv:
+        if resource_check is None:
+            raise workflow_schedule_files.ScheduleFileError(
+                "Could not check the current device resource budget."
+            )
+        try:
+            resource_check(total)
+        except strict_workflow.WorkflowValidationError as error:
+            raise workflow_schedule_files.ScheduleFileError(str(error)) from error
+    elif total > MAX_SCAN_BYTES:
+        raise workflow_schedule_files.ScheduleFileError("Folder scan exceeds the 200 MiB limit.")
 
 
 def _entries(folder):
@@ -96,8 +110,7 @@ def read_candidate(inputs, key, read_other, *, allow_large_csv=False, resource_c
                     if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise FolderWaiting(f"Waiting for {Path(path).name} to finish changing.")
                     total += len(data)
-                    if total > MAX_SCAN_BYTES:
-                        raise workflow_schedule_files.ScheduleFileError("Folder scan exceeds the 200 MiB limit.")
+                    _check_scan_size(total, allow_large_csv, resource_check)
                 elif item["kind"] == "local":
                     data = workflow_schedule_files.read_input(item["path"], allow_large_csv=allow_large_csv, resource_check=resource_check)
                 else:
@@ -158,8 +171,7 @@ def next_changed(inputs, ledger, read_vault, *, allow_large_csv=False, resource_
                             if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                                 raise FolderWaiting(f"Waiting for {Path(path).name} to finish changing.")
                             total += len(data)
-                            if total > MAX_SCAN_BYTES:
-                                raise workflow_schedule_files.ScheduleFileError("Folder scan exceeds the 200 MiB limit.")
+                            _check_scan_size(total, allow_large_csv, resource_check)
                         elif item["kind"] == "local":
                             data = workflow_schedule_files.read_input(item["path"], allow_large_csv=allow_large_csv, resource_check=resource_check)
                         else:

@@ -11,14 +11,15 @@ from . import strict_workflow, workflow_large_inputs
 
 
 class _BoundedOutput:
-    def __init__(self):
+    def __init__(self, limit):
         self.data = bytearray()
+        self.limit = limit
 
     def write(self, text):
         encoded = text.encode("utf-8")
-        if len(self.data) + len(encoded) > workflow_large_inputs.MAX_OUTPUT_BYTES:
+        if len(self.data) + len(encoded) > self.limit:
             raise strict_workflow.WorkflowValidationError(
-                "Large CSV schedule output exceeds the 20 MiB output limit."
+                "Large CSV schedule output exceeds the current memory and storage budget."
             )
         self.data.extend(encoded)
         return len(text)
@@ -66,7 +67,7 @@ def process(stream, options):
             plans.append((action, indices, params, keep))
             results.append({"action": action, "rows_before": 0, "rows_after": 0, "changed": 0})
             current = step["columns_after"]
-        output = _BoundedOutput()
+        output = _BoundedOutput(options.get("max_output_bytes", workflow_large_inputs.MAX_OUTPUT_BYTES))
         writer = csv.writer(output, lineterminator="\n")
         if options.get("output"):
             writer.writerow(current)

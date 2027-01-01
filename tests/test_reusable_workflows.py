@@ -1050,10 +1050,13 @@ def test_manual_local_delivery_is_owned_confirmed_and_resists_folder_replacement
     assert path == folder / f"{run['id']}.csv" and path.read_bytes() == b"name,id\nalice,001\n"
     assert client.post(delivery, headers=headers("a"), json=body).status_code == 400
     assert path.read_bytes() == b"name,id\nalice,001\n"
+    path.unlink()
     with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
-        desktop_vault.write_encrypted_bytes(Path(run["output_path"]), b"x" * (20 * 1024 * 1024 + 1))
-    too_large = client.post(delivery, headers=headers("a"), json=body)
-    assert too_large.status_code == 400 and "20 MiB" in too_large.text
+        large_output = b"x" * (20 * 1024 * 1024 + 1)
+        desktop_vault.write_encrypted_bytes(Path(run["output_path"]), large_output)
+    delivered_large_output = client.post(delivery, headers=headers("a"), json=body)
+    assert delivered_large_output.status_code == 200, delivered_large_output.text
+    assert path.read_bytes() == large_output
     with account_workspace("https://project.supabase.co", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"):
         history_path = main.HISTORY_DIR / f"{run['id']}.json"
         stored = main._read_record(history_path)
@@ -3211,7 +3214,14 @@ def test_automatic_large_csv_is_opt_in_and_keeps_output_bounded(desktop, tmp_pat
             "interval_days": 1, "confirm": True}
     assert client.post(endpoint, headers=headers("a"), json=body).status_code == 400
     assert client.post(endpoint, headers=headers("b"), json={**body, "large_csv_inputs": True}).status_code == 404
-    monkeypatch.setattr(main.workflow_large_inputs, "check_resources", lambda paths, input_size=0: None)
+    monkeypatch.setattr(
+        main.workflow_large_inputs, "check_resources",
+        lambda paths, input_size=0: main.workflow_large_inputs.ResourceLimits(
+            main.workflow_large_inputs.MAX_INPUT_BYTES,
+            main.workflow_large_inputs.MAX_OUTPUT_BYTES,
+            main.workflow_large_inputs.WORKER_MEMORY_BYTES,
+        ),
+    )
     saved = client.post(endpoint, headers=headers("a"), json={**body, "large_csv_inputs": True})
     assert saved.status_code == 200, saved.text
     schedule = saved.json()["schedule"]
@@ -3254,20 +3264,28 @@ def test_automatic_large_csv_is_opt_in_and_keeps_output_bounded(desktop, tmp_pat
     too_large_output = client.post(endpoint, headers=headers("a"), json={
         **body, "large_csv_inputs": True, "inputs": [{"kind": "local", "path": str(folder_file)}],
     })
-    assert too_large_output.status_code == 400 and "output exceeds the 20 MiB" in too_large_output.text
+    assert too_large_output.status_code == 400 and "current memory and storage budget" in too_large_output.text
 
 
 def test_large_csv_boundaries_and_workflow_restrictions(tmp_path, monkeypatch):
     from fbroom import strict_workflow, workflow_large_inputs, workflow_schedule_files
 
     source = tmp_path / "boundary.csv"
-    with source.open("wb") as file:
-        file.truncate(workflow_large_inputs.MAX_INPUT_BYTES)
-    assert len(workflow_schedule_files.read_input(str(source), allow_large_csv=True)) == 100 * 1024 * 1024
-    with source.open("ab") as file:
-        file.write(b"x")
-    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="100 MiB"):
-        workflow_schedule_files.read_input(str(source), allow_large_csv=True)
+    source.write_bytes(b"value\n" + b"x" * 32 + b"\n")
+    monkeypatch.setattr(workflow_large_inputs, "MAX_INPUT_BYTES", 8)
+    checked_sizes = []
+    assert workflow_schedule_files.read_input(
+        str(source), allow_large_csv=True, resource_check=checked_sizes.append,
+    ) == b"value\n" + b"x" * 32 + b"\n"
+    assert checked_sizes == [source.stat().st_size]
+
+    def reject_size(_):
+        raise strict_workflow.WorkflowValidationError("current device resource budget exceeded")
+
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="current device resource budget"):
+        workflow_schedule_files.read_input(
+            str(source), allow_large_csv=True, resource_check=reject_size,
+        )
     source.unlink()
     workflow = {"steps": [], "join_template": {"left_key": "id"}}
     with pytest.raises(strict_workflow.WorkflowValidationError, match="no joins"):
@@ -3323,14 +3341,112 @@ def test_large_csv_worker_limits_and_size_aware_resources(tmp_path, monkeypatch)
 
     monkeypatch.setattr(large, "_available_memory", lambda: (900 * 1024**2, 900 * 1024**2))
     large.check_resources([tmp_path], 20 * 1024**2)
-    with pytest.raises(strict_workflow.WorkflowValidationError, match="commit space"):
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="current memory and storage budget"):
         large.check_resources([tmp_path], 100 * 1024**2)
     monkeypatch.setattr(large, "_available_memory", lambda: (700 * 1024**2, 2 * 1024**3))
-    with pytest.raises(strict_workflow.WorkflowValidationError, match="available memory"):
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="current memory and storage budget"):
         large.check_resources([tmp_path], 100 * 1024**2)
-    monkeypatch.setattr(large, "WORKER_MEMORY_BYTES", 1024 * 1024)
-    with pytest.raises(strict_workflow.WorkflowValidationError, match="worker"):
+    monkeypatch.setattr(
+        large, "_available_memory",
+        lambda: (large.RESERVE_BYTES + large.MIN_WORKER_MEMORY_BYTES,
+                 large.RESERVE_BYTES + large.MIN_WORKER_MEMORY_BYTES),
+    )
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="current memory and storage budget"):
         large.run_worker(b"a\n1\n", {"delimiter": ",", "output": True})
+
+
+def test_desktop_large_csv_budgets_can_exceed_legacy_byte_ceilings(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fbroom import workflow_large_inputs as large
+
+    gib = 1024**3
+    monkeypatch.setattr(large, "_available_memory", lambda: (4 * gib, 4 * gib))
+    monkeypatch.setattr(large.shutil, "disk_usage", lambda path: SimpleNamespace(free=8 * gib))
+
+    limits = large.check_resources([tmp_path], 150 * 1024**2)
+
+    assert limits.max_input_bytes > 100 * 1024**2
+    assert limits.max_output_bytes > 20 * 1024**2
+    assert limits.worker_memory_bytes > 256 * 1024**2
+    assert large.max_upload_size([tmp_path]) > 100 * 1024**2
+
+
+def test_large_folder_scan_uses_current_resource_budget():
+    from fbroom import strict_workflow, workflow_folder_inputs, workflow_schedule_files
+
+    checked = []
+    workflow_folder_inputs._check_scan_size(250 * 1024**2, True, checked.append)
+    assert checked == [250 * 1024**2]
+
+    def reject_size(_):
+        raise strict_workflow.WorkflowValidationError("current device resource budget exceeded")
+
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="current device resource budget"):
+        workflow_folder_inputs._check_scan_size(250 * 1024**2, True, reject_size)
+    with pytest.raises(workflow_schedule_files.ScheduleFileError, match="200 MiB"):
+        workflow_folder_inputs._check_scan_size(250 * 1024**2, False, None)
+
+
+def test_cloud_large_csv_limits_follow_available_memory_and_storage():
+    from fbroom import workflow_large_inputs as large
+
+    gib = 1024**3
+    limits = large._resource_limits_from(4 * gib, 4 * gib, 8 * gib, 200 * 1024**2)
+
+    assert limits.max_input_bytes > 100 * 1024**2
+    assert limits.max_output_bytes > 20 * 1024**2
+    assert limits.worker_memory_bytes >= large.WORKER_MEMORY_BYTES
+
+    with pytest.raises(large.strict_workflow.WorkflowValidationError, match="current memory and storage budget"):
+        large._resource_limits_from(800 * 1024**2, 800 * 1024**2, 600 * 1024**2, 100 * 1024**2)
+
+
+def test_linux_large_csv_worker_rechecks_and_tightens_resource_budgets(monkeypatch):
+    from types import SimpleNamespace
+    from fbroom import workflow_large_inputs as large
+
+    current_limits = SimpleNamespace(max_output_bytes=32, worker_memory_bytes=64)
+    calls = []
+    monkeypatch.setattr(large.sys, "platform", "linux")
+    monkeypatch.setattr(large, "check_resources", lambda paths, size: (
+        calls.append((paths, size)) or current_limits
+    ))
+    monkeypatch.setattr(large, "_run_linux_worker", lambda data, options: (options, 1))
+    options, _ = large.run_worker(b"a\n1\n", {
+        "delimiter": ",", "output": True,
+        "max_output_bytes": 48, "worker_memory_bytes": 96,
+    }, resource_paths=["/app/data"])
+
+    assert calls == [(["/app/data"], 4)]
+    assert options["max_output_bytes"] == 32
+    assert options["worker_memory_bytes"] == 64
+
+
+def test_large_csv_worker_accepts_output_above_legacy_cap_when_budget_allows():
+    from fbroom import workflow_csv_worker, workflow_large_inputs
+
+    row = "x" * 110_000 + "\n"
+    source = io.StringIO("value\n" + row * 200)
+    result = workflow_csv_worker.process(source, {
+        "delimiter": ",", "steps": [], "output": True,
+        "max_output_bytes": 24 * 1024 * 1024,
+    })
+
+    assert len(base64.b64decode(result["content"])) > workflow_large_inputs.MAX_OUTPUT_BYTES
+
+
+def test_large_csv_output_validation_uses_table_budget(monkeypatch):
+    from types import SimpleNamespace
+    from fbroom import strict_workflow, workflow_large_inputs as large
+
+    monkeypatch.setattr(large, "MAX_OUTPUT_BYTES", 5)
+    table = SimpleNamespace(columns=["a"], rows=[["x" * 10]], max_output_bytes=20)
+
+    large.validate_output(table)
+
+    limited_table = strict_workflow.WorkflowTable(columns=["a"], rows=[["x" * 10]])
+    with pytest.raises(strict_workflow.WorkflowValidationError, match="available output budget"):
+        large.validate_output(limited_table)
 
 
 def test_large_csv_worker_timeout_covers_blocked_input(monkeypatch):
@@ -3379,33 +3495,30 @@ def test_large_csv_worker_does_not_inherit_account_secrets(monkeypatch):
     assert result["input_rows"] == 1
 
 
-def test_automatic_large_csv_full_100_mib(desktop, tmp_path):
+def test_automatic_large_csv_exceeds_legacy_byte_ceilings(desktop, tmp_path):
     from fbroom import strict_workflow, workflow_large_inputs
 
-    try:
-        workflow_large_inputs.check_resources([tmp_path], workflow_large_inputs.MAX_INPUT_BYTES)
-    except strict_workflow.WorkflowValidationError as error:
-        pytest.skip(str(error))
     client, headers, upload = desktop
-    _, normalized = upload("a", "sample.csv", b"kind,value\nkeep,ok\n")
+    _, normalized = upload("a", "sample.csv", b"value\nx\n")
     saved = client.post("/desktop/reusable-workflows", headers=headers("a"), json={
-        "name": "Full-size CSV", "source_path": normalized,
-        "steps": [{"action": "delete_rows_where", "column": "kind", "params": {"equals": "drop"}}],
+        "name": "Resource-sized CSV", "source_path": normalized,
+        "steps": [{"action": "normalize", "column": "value", "params": {"case": "trim"}}],
     })
     assert saved.status_code == 200, saved.text
     workflow_id = saved.json()["workflow"]["id"]
     assert client.post(f"/desktop/reusable-workflows/{workflow_id}/approve", headers=headers("a"), json={"confirm": True}).status_code == 200
     source = tmp_path / "full-size.csv"
-    header = b"kind,value\nkeep,ok\n"
-    row = b"drop," + b"x" * 100_000 + b"\n"
-    count, remainder = divmod(workflow_large_inputs.MAX_INPUT_BYTES - len(header), len(row))
+    header = b"value\n"
+    row = b" " + b"x" * 500 + b" " * 1700 + b"\n"
     with source.open("xb") as file:
         file.write(header)
-        for _ in range(count):
+        for _ in range(50_000):
             file.write(row)
-        assert remainder >= 6
-        file.write(b"drop," + b"x" * (remainder - 6) + b"\n")
-    assert source.stat().st_size == 100 * 1024**2
+    assert source.stat().st_size > workflow_large_inputs.MAX_INPUT_BYTES
+    try:
+        workflow_large_inputs.check_resources([tmp_path], source.stat().st_size)
+    except strict_workflow.WorkflowValidationError as error:
+        pytest.skip(str(error))
     endpoint = "/desktop/reusable-workflows/automatic-schedules"
     saved = client.post(endpoint, headers=headers("a"), json={
         "workflow_id": workflow_id, "inputs": [{"kind": "local", "path": str(source)}],
@@ -3420,7 +3533,9 @@ def test_automatic_large_csv_full_100_mib(desktop, tmp_path):
     assert tick.json()["schedule"]["last_result"]["status"] == "completed", tick.text
     history = client.get("/desktop/reusable-workflows/history", headers=headers("a")).json()["history"]
     run = next(item for item in history if item.get("automatic_schedule_id") == schedule["id"])
-    assert desktop_vault.read_bytes(Path(run["output_path"])) == header
+    output = desktop_vault.read_bytes(Path(run["output_path"]))
+    assert len(output) > workflow_large_inputs.MAX_OUTPUT_BYTES
+    assert output.startswith(header + b"x" * 500 + b"\n")
     source.unlink()
 
 
@@ -3896,6 +4011,21 @@ def test_scheduled_bundle_reports_incomplete_temporary_cleanup_failure(tmp_path,
     assert not target.exists()
     for path in tmp_path.glob(".falconbroom-*.tmp"):
         path.unlink()
+
+
+def test_large_scheduled_output_delivery_has_no_fixed_20_mib_ceiling(monkeypatch):
+    files = main.workflow_schedule_files
+    delivered = []
+
+    def publish(folder, filename, data, identity, temporary_name):
+        delivered.append((filename, len(data)))
+        return "saved"
+
+    monkeypatch.setattr(files.workflow_delivery_windows, "publish", publish)
+    data = b"x" * (files.MAX_BYTES + 1)
+
+    assert files.deliver("folder", "large.csv", data, {}) == "saved"
+    assert delivered == [("large.csv", files.MAX_BYTES + 1)]
 
 
 def test_delivery_locks_folder_and_ancestors_against_rename(tmp_path, monkeypatch):

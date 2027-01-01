@@ -19,10 +19,27 @@ and backups, and verify results.
    schedules. A browser schedule does not watch the original files on your
    computer and will not automatically refresh when those originals change.
    Upload a new copy to use changed contents.
-4. For unattended monitoring of changing local folders, optionally install and
-   pair the separate Windows helper, then choose its registered folders as
-   schedule inputs. See [local-folder-helper.md](local-folder-helper.md) for
-   installation, scope and security details.
+4. For a CSV or TSV larger than the standard input limit, choose **Large
+   CSV/TSV mode** when creating the schedule and upload the file using the
+   large-input control. Unlike standard uploads, large-mode inputs and outputs
+   have no fixed byte-size ceiling: the API calculates capacity from currently
+   available memory, commit and vault storage. The available capacity can
+   change between upload and execution, and an upload or run can be rejected
+   if resources are insufficient. This mode accepts one CSV/TSV input only;
+   it does not support joins, branches, quality rules or most transformations.
+   It remains limited to 100,000 rows, 200 columns and 1,000,000 cells, with
+   CSV headers limited to 1 MiB and a time-limited worker.
+5. For local SQLite tables, install and pair the Windows helper, register the
+   database, select a table and upload a sample snapshot. The database itself
+   stays on your computer; the selected table snapshot is uploaded to your
+   account vault. A scheduled helper input monitors that database and uploads
+   a fresh table snapshot after it changes and remains stable. See
+   [local-folder-helper.md](local-folder-helper.md) for limits and security
+   details.
+6. For unattended monitoring of changing local folders, optionally install
+   and pair the separate Windows helper, then choose its registered folders
+   as schedule inputs. See [local-folder-helper.md](local-folder-helper.md)
+   for installation, scope and security details.
 
 ## Download outputs
 
@@ -56,9 +73,13 @@ Uploads, workflow definitions, settings, checkpoints, schedules, run history,
 queued helper snapshots and outputs are associated with your signed-in account
 and stored by the cloud service. The service encrypts managed data at rest,
 but this is not end-to-end encryption: the API and worker process authorized
-data on the server. An ordinary download or **Save as…** copy is outside the
-vault. Deleting a source upload does not necessarily remove related workflow
-snapshots, outputs, history or copies saved elsewhere.
+data on the server. Large CSV/TSV files and helper-created SQLite table
+snapshots are uploaded and processed by the cloud service. Large input/output
+byte capacity is determined by current server resources, not a fixed 100/20
+MiB ceiling. An ordinary
+download or **Save as…** copy is outside the vault. Deleting a source upload
+does not necessarily remove related workflow snapshots, outputs, history or
+copies saved elsewhere.
 
 Read the [draft customer privacy notice](customer-privacy-notice-draft.md) and
 [browser deployment notes](browser-mvp-deployment.md) for data-handling,

@@ -1,6 +1,6 @@
 # FalconBroom Privacy Notice (Draft)
 
-Last updated: December 31, 2026
+Last updated: January 1, 2027
 
 This draft is provided for review and has not been finalized.
 
@@ -44,8 +44,11 @@ or from a folder. Files are uploaded individually; the original folder structure
 is not retained. Browser schedules normally use the uploaded vault copies and
 do not monitor or refresh from the original files. If you separately install
 and pair the optional Windows local-folder helper, it can upload new snapshots
-of supported files in selected folders for scheduled processing; see the
-specific disclosure below.
+of supported files in selected folders for scheduled processing. Large CSV/TSV
+mode uploads and processes files subject to server-resource-based byte
+capacity, plus row, column, cell, workflow and execution-time limits. The helper
+can also read a selected SQLite table locally and upload a CSV snapshot; it
+does not upload the SQLite database itself. See the specific disclosure below.
 
 ### What information does FalconBroom collect?
 
@@ -59,9 +62,11 @@ process:
 - For the browser app, files selected for upload, account-owned workflow data
   and outputs stored by the cloud API, and downloads you request. If you install
   the optional local-folder helper, its paired device ID and name, registered
-  folder IDs and display names, schedule queue metadata, and snapshots it
-  uploads are also processed. The helper keeps selected folder paths and scan
-  state in a local settings file on that Windows user profile.
+  folder IDs and display names, registered SQLite database names and selected
+  table names, schedule queue metadata, and folder/SQLite snapshots it uploads
+  are also processed. The helper keeps selected folder and database paths,
+  database identity information, and scan state in a local settings file on
+  that Windows user profile.
 - Your cleaning instructions, recipes, workflow settings, processing history,
   generated outputs, and, if you use connected workflows, queue and lineage
   records linking schedules, runs and selected outputs.
@@ -417,13 +422,27 @@ For the opt-in large scheduled CSV/TSV mode, the desktop backend reads the
 authorized input and retains the account and vault operations. A separate
 Windows job-limited worker receives plaintext input and workflow options over
 local anonymous pipes and returns the result for vault storage. The worker is
-limited to 256 MiB of job memory but is not a security sandbox; plaintext also
-exists in memory in the parent and worker during processing. The app removes
+limited by a Windows job-memory budget derived from currently available
+resources, but is not a security sandbox; plaintext also exists in memory in
+the parent and worker during processing. The app removes
 its FalconBroom- and Supabase-prefixed environment variables from the child,
 but other inherited environment settings and same-user access remain relevant.
-The limit applies only to this worker, not to the app's total memory use.
-The input limit is 100 MiB and the output limit is 20 MiB, subject to further
-format, workflow and resource limits.
+The job-memory limit applies only to this worker, not to the app's total memory
+use. Input and output byte budgets are calculated from available device memory,
+commit space and vault storage; this mode no longer uses fixed 100 MiB input,
+20 MiB output or 256 MiB worker ceilings. Resource checks are estimates and
+do not reserve capacity. Row, column, cell, header, CSV field-size, workflow
+and worker-time limits still apply.
+
+In the browser's opt-in large CSV/TSV mode, the input is uploaded to the
+account vault and processed by a separate resource-limited cloud worker.
+Authorized processing decrypts the input; plaintext can exist in server
+memory and temporary processing storage. The API derives allowable input and
+output byte sizes from currently available memory, commit and storage instead
+of using fixed 100 MiB and 20 MiB byte ceilings. This available capacity may
+vary, and uploads or runs can be rejected when resources are insufficient.
+Row, column, cell, workflow and worker-time limits still apply. It is not a
+local-only or end-to-end encrypted mode.
 
 For managed Source and Joins CSV outputs, the updated desktop app uses a
 bounded in-memory buffer when possible. Larger CSVs and other supported output
@@ -513,6 +532,9 @@ When you select a file or a folder's files in the browser, the selected
 supported files are transmitted individually to the API and stored as
 account-owned uploads. Folder hierarchy is not preserved. Scheduled workflows
 use the uploaded copies and do not read changing files on your computer.
+The optional large CSV/TSV mode also uploads the selected file to the account
+vault; the cloud worker processes it under dynamically calculated memory and
+storage byte budgets, plus row, column, cell, workflow and execution limits.
 Output downloads are decrypted for your authenticated request. An ordinary
 download or Chrome **Save as** copy is a plaintext file outside FalconBroom's
 vault; encrypted ZIP downloads protect the archive with the passphrase you
@@ -530,18 +552,24 @@ The optional Windows local-folder helper is a separate program, not required
 for ordinary browser uploads or schedules. After you install and explicitly
 pair it, the helper runs as your signed-in Windows user, scans only the
 supported files directly inside folders you choose, and uploads changed file
-snapshots to your account vault. It does not scan subfolders. Its local
-settings file contains the selected folder paths and scan/retry state; the
-helper's separate device credential is stored in Windows Credential Manager.
-The server stores a hash of that credential plus device, folder-registration
-and schedule-queue metadata. Removing a folder or revoking the helper pauses
-dependent schedules, but does not automatically erase previously uploaded
-snapshots, outputs or history. Uninstalling the helper does not delete its
-local settings file or cloud data. Revoke the pairing and review/delete
-retained cloud data separately. The helper only runs while that Windows user
-is signed in and the computer is awake. Its loopback protections do not defend
-against malware already running as that user or compromise of the trusted
-FalconBroom website.
+snapshots to your account vault. It does not scan subfolders. For SQLite, it
+opens a registered database read-only, reads selected tables, and uploads CSV
+snapshots; the database itself stays on the computer. A database or WAL can be
+up to 100 MiB, and each table snapshot is limited to 20 MiB, 100,000 rows and
+1,000,000 cells. large CSV/TSV folder schedules stream files to the API, which derives byte
+budgets from current server memory and storage before upload and execution.
+The helper's local settings file
+contains selected folder/database paths, database identity and scan/retry
+state; its separate device credential is stored in Windows Credential
+Manager. The server stores a hash of that credential plus device,
+folder/database-registration and schedule-queue metadata. Removing a folder
+or database, or revoking the helper, pauses dependent schedules, but does not
+automatically erase previously uploaded snapshots, outputs or history.
+Uninstalling the helper does not delete its local settings file or cloud data.
+Revoke the pairing and review/delete retained cloud data separately. The
+helper only runs while that Windows user is signed in and the computer is
+awake. Its loopback protections do not defend against malware already running
+as that user or compromise of the trusted FalconBroom website.
 
 ## Your Choices and Rights
 

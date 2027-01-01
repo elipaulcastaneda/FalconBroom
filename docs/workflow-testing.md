@@ -407,21 +407,24 @@ shared-memory file; the database is opened read-only. Row ordering is unspecifie
 
 Opt in to **Allow large scheduled CSV/TSV inputs** for one local file or folder.
 Only trim, rename, drop-column and delete-row steps are accepted; joins, branches,
-quality rules and other transformations are rejected. Inputs can be up to 100 MiB,
-100,000 rows, 200 columns, one million cells and 1 MiB of UTF-8 headers; the
-normal CSV field-size limit still applies. The output must fit within 20 MiB,
-including for delivery. Folder scans retain their 200 MiB cumulative limit.
-Processing runs in a separate worker limited to 256 MiB. Available physical
-memory and commit requirements increase with input size, and the vault needs
-512 MiB of free space. These checks are estimates, not a reservation. The app
-must remain open and signed in for scheduled checks; originals are not modified.
+quality rules and other transformations are rejected. Input and output byte
+budgets and the separate Windows worker's memory limit are calculated from
+currently available memory, commit space and vault storage; there are no fixed
+100 MiB input, 20 MiB output or 256 MiB worker ceilings. These checks are
+estimates, are rechecked before inputs are read and before worker execution,
+and do not reserve resources.
+Inputs remain limited to 100,000 rows, 200 columns, one million cells and 1 MiB
+of UTF-8 headers; the normal CSV field-size limit still applies. Large-mode
+folder scans use the same current resource budget rather than the standard
+200 MiB cumulative scan ceiling. A 512 MiB vault free-space reserve remains.
+The app must remain open and signed in for scheduled checks; originals are not
+modified.
 
-Use synthetic input and a suitable approved workflow that removes enough rows or
-columns to make the output no larger than 20 MiB. Verify the input, output and
-error for an oversized output. Other formats and workflows retain their normal limits.
-One packaged-worker test with 100 MiB of synthetic input and 19.1 MiB of output
-measured 123.2 MiB peak job commit. This is one observation, not a worst-case
-estimate; the enforced 256 MiB worker limit can reject other inputs.
+Use synthetic input exceeding the former 100 MiB size and a suitable approved
+workflow producing output larger than the former 20 MiB ceiling. Verify both
+complete successfully on a sufficiently provisioned test device, and verify
+that constrained memory or storage produces a clear resource-budget rejection.
+Other formats and workflows retain their normal limits.
 
 ### Folder inputs and retention
 
@@ -451,7 +454,8 @@ schedule due together. A folder backlog should not keep the other due
 schedule from receiving a check. In a separate test, place a recently changed
 file before a stable file alphabetically; the stable file should run while the
 other waits. Missing or ambiguous join matches can still pause the schedule,
-and the 200 MiB scan limit still applies.
+and the 200 MiB scan limit still applies to standard folder scans. Large-mode
+folder scans instead use the current device resource budget.
 
 The 60-second settling time cannot guarantee a producer has finished writing.
 Folder changes are observed only at checks; a file removed and restored

@@ -13,7 +13,9 @@ Consent & PII
 - Browser uploads, workflow records, helper snapshots and outputs are sent to
   the configured account API and may remain on its persistent server volume.
   At-rest encryption does not mean end-to-end encryption; the service decrypts
-  data for authorized processing. Use synthetic data for tests and review the
+  data for authorized processing. Large CSV/TSV inputs and CSV snapshots of
+  selected local SQLite tables are also uploaded for cloud processing. Use
+  synthetic data for tests and review the
   [customer privacy notice draft](docs/customer-privacy-notice-draft.md) and
   [browser deployment guide](docs/browser-mvp-deployment.md).
 - On the updated Windows desktop app, managed uploads and their metadata,

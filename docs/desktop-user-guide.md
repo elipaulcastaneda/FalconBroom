@@ -128,12 +128,17 @@ the history section when the referenced run is not listed.
   database and WAL are each limited to 100 MiB, and the CSV snapshot to
   20 MiB, 100,000 rows, 200 columns and one million cells.
 - The opt-in **Allow large scheduled CSV/TSV inputs** mode applies only to
-  one local file or folder, up to 100 MiB per file, with trim, rename,
+  one local file or folder, with a size budget based on current device memory,
+  commit space and vault storage, with trim, rename,
   drop-column and delete-row operations. It excludes joins, branches, quality
-  rules and other transformations. Output remains capped at 20 MiB, with
-  additional row, cell, header and CSV field-size limits. A Windows job limits
-  the worker to 256 MiB; available memory, commit and vault disk-space checks
-  can prevent a run. Other manual uploads and formats retain their own limits.
+  rules and other transformations. There are no fixed input or output byte
+  ceilings in this mode; available resources are rechecked for each run and
+  can prevent processing. Inputs remain limited to 100,000 rows, 200 columns,
+  one million cells and 1 MiB of UTF-8 headers, and the normal CSV field-size
+  limit still applies. A separate Windows worker receives a memory limit
+  derived from available resources. The vault drives retain a 512 MiB free
+  space reserve; resource checks do not reserve capacity. Other uploads and
+  formats retain their existing limits.
 - Snapshots, run history and managed outputs are stored in the account vault.
   Optional delivery is either an unencrypted local copy or an encrypted ZIP;
   ZIP names and entry names remain visible. A remembered passphrase is stored

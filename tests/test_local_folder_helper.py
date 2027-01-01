@@ -1,6 +1,8 @@
 import base64
 from pathlib import Path
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from fbroom import desktop_vault
@@ -62,6 +64,90 @@ def test_local_helper_pairing_upload_and_snapshot_queue_are_account_scoped(tmp_p
     assert desktop_vault.encrypted_path(Path(source_path)).is_file()
     assert fb._require_owned_file(source_path, {"id": "account-a"}) == Path(source_path).resolve()
 
+    monkeypatch.setattr(fb.workflow_large_inputs, "check_resources", lambda paths, input_size=0: None)
+    large_upload = client.post(
+        "/desktop/local-folder-helper/upload-large-input",
+        headers={**helper_headers, "X-FalconBroom-Filename": "large.tsv"},
+        content=b"name\tvalue\nAlice\t1\n",
+    )
+    assert large_upload.status_code == 200, large_upload.text
+    large_path = Path(large_upload.json()["path"])
+    assert desktop_vault.encrypted_path(large_path).is_file()
+    assert fb._require_owned_file(str(large_path), {"id": "account-a"}) == large_path.resolve()
+    with pytest.raises(HTTPException) as other_account:
+        fb._require_owned_file(str(large_path), {"id": "account-b"})
+    assert other_account.value.status_code == 404
+
+    invalid_name = client.post(
+        "/desktop/local-folder-helper/upload-large-input",
+        headers={**helper_headers, "X-FalconBroom-Filename": "large.xlsx"},
+        content=b"not a csv",
+    )
+    assert invalid_name.status_code == 400
+    with monkeypatch.context() as patch:
+        patch.setattr(fb.workflow_large_inputs, "MAX_INPUT_BYTES", 8)
+        oversized = client.post(
+            "/desktop/local-folder-helper/upload-large-input",
+            headers={**helper_headers, "X-FalconBroom-Filename": "too-large.csv"},
+            content=b"123456789",
+        )
+    assert oversized.status_code == 413
+    assert not list(large_path.parent.glob(".*.uploadtmp"))
+
+    failed_paths = []
+
+    def fail_owner_write(path, user):
+        failed_paths.append(Path(path))
+        raise OSError("simulated metadata write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fb, "_write_file_owner", fail_owner_write)
+        failed_upload = client.post(
+            "/desktop/local-folder-helper/upload-large-input",
+            headers={**helper_headers, "X-FalconBroom-Filename": "failed.csv"},
+            content=b"name,value\nAlice,1\n",
+        )
+    assert failed_upload.status_code == 500
+    assert failed_paths
+    assert not desktop_vault.encrypted_path(failed_paths[0]).exists()
+
+    sqlite_id = "f" * 32
+    registered_sqlite = client.put(
+        "/desktop/local-folder-helper/sqlite-databases",
+        headers=helper_headers,
+        json={"databases": [{"id": sqlite_id, "name": "ledger.db"}]},
+    )
+    assert registered_sqlite.status_code == 200, registered_sqlite.text
+    sqlite_schedule_id = f"workflowauto_{'1' * 32}"
+    sqlite_schedule = {
+        "id": sqlite_schedule_id,
+        "type": "reusable_workflow_automatic_schedule",
+        "owner": {"user_id": "account-a"},
+        "workflow_id": f"workflow_{'2' * 32}",
+        "workflow_name": "SQLite example",
+        "workflow_version": 1,
+        "inputs": [{"kind": "vault", "path": source_path, "sheet_name": None}],
+        "local_helper": {
+            "device_id": device["device_id"],
+            "sources": [{
+                "input_index": 0, "kind": "sqlite", "database_id": sqlite_id,
+                "database_name": "ledger.db", "table_name": "transactions",
+            }],
+        },
+        "helper_queue": [],
+        "helper_ledger": {},
+        "state": "active",
+        "next_due": "2099-01-01T00:00:00+00:00",
+    }
+    fb._write_record(fb.RECIPES_DIR / f"{sqlite_schedule_id}.json", sqlite_schedule)
+    removed_sqlite = client.delete(
+        f"/desktop/local-folder-helper/sqlite-databases/{sqlite_id}",
+        headers=helper_headers,
+    )
+    assert removed_sqlite.status_code == 200, removed_sqlite.text
+    assert removed_sqlite.json()["paused_schedules"] == [sqlite_schedule_id]
+    assert fb._read_record(fb.RECIPES_DIR / f"{sqlite_schedule_id}.json")["state"] == "paused"
+
     schedule_id = f"workflowauto_{'b' * 32}"
     schedule = {
         "id": schedule_id,
@@ -101,7 +187,8 @@ def test_local_helper_pairing_upload_and_snapshot_queue_are_account_scoped(tmp_p
 
     listed = client.get("/desktop/local-folder-helper/schedules", headers=helper_headers)
     assert listed.status_code == 200
-    assert listed.json()["schedules"][0]["queued"] == 1
+    listed_schedules = {item["id"]: item for item in listed.json()["schedules"]}
+    assert listed_schedules[schedule_id]["queued"] == 1
     removed = client.delete(
         f"/desktop/local-folder-helper/folders/{folder_id}", headers=helper_headers,
     )

@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -24,7 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from . import workflow_delivery_windows
+from . import workflow_delivery_windows, workflow_sqlite
 from .workflow_local_paths import MAX_BYTES, local_path, read_local_input
 
 
@@ -35,6 +35,7 @@ POLL_SECONDS = 15
 SETTLE_SECONDS = 60
 MAX_FILES = 1000
 INPUT_SUFFIXES = {".csv", ".tsv", ".xlsx"}
+SQLITE_SUFFIXES = workflow_sqlite.SQLITE_SUFFIXES
 ALLOWED_ORIGINS = {
     value.strip().rstrip("/")
     for value in os.environ.get(
@@ -66,12 +67,13 @@ def _read_config() -> dict:
         try:
             value = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {"folders": [], "stability": {}, "seen": {}, "pending": {}}
+            return {"folders": [], "sqlite_databases": [], "stability": {}, "seen": {}, "pending": {}}
         except (OSError, ValueError) as error:
             raise RuntimeError("Local helper settings are unavailable or invalid") from error
         if not isinstance(value, dict):
             raise RuntimeError("Local helper settings are invalid")
         value.setdefault("folders", [])
+        value.setdefault("sqlite_databases", [])
         value.setdefault("stability", {})
         value.setdefault("seen", {})
         value.setdefault("pending", {})
@@ -139,16 +141,18 @@ def _validated_folder(path_value: str, expected_identity: dict | None = None) ->
     return path, identity
 
 
-def _folder_entries(folder: Path) -> dict[str, tuple[Path, os.stat_result]]:
+def _folder_entries(folder: Path, allow_large_csv: bool = False) -> dict[str, tuple[Path, os.stat_result]]:
     entries = {}
+    suffixes = {".csv", ".tsv"} if allow_large_csv else INPUT_SUFFIXES
     with os.scandir(folder) as contents:
         for entry in contents:
             path = Path(entry.path)
-            if path.suffix.lower() not in INPUT_SUFFIXES:
+            suffix = path.suffix.lower()
+            if suffix not in suffixes:
                 continue
             try:
                 info = entry.stat(follow_symlinks=False)
-                local_path(str(path), directory=False, suffixes=INPUT_SUFFIXES)
+                local_path(str(path), directory=False, suffixes=suffixes)
             except (OSError, ValueError) as error:
                 raise ValueError("A monitored folder contains an unavailable or redirected input") from error
             if not stat.S_ISREG(info.st_mode):
@@ -156,12 +160,49 @@ def _folder_entries(folder: Path) -> dict[str, tuple[Path, os.stat_result]]:
             key = path.stem.casefold()
             if key in entries:
                 raise ValueError(f"Folder contains ambiguous matching filenames for {path.stem}")
-            if info.st_size > MAX_BYTES:
+            if not allow_large_csv and info.st_size > MAX_BYTES:
                 raise ValueError(f"{path.name} exceeds the 20 MiB local-helper limit")
             entries[key] = (path, info)
             if len(entries) > MAX_FILES:
                 raise ValueError("A monitored folder contains more than 1000 supported files")
     return entries
+
+
+def _sqlite_identity(path: Path) -> dict[str, str]:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError as error:
+        raise ValueError("The selected SQLite database is unavailable") from error
+    if not stat.S_ISREG(info.st_mode) or (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise ValueError("Redirected SQLite database files are not supported")
+    return {"device": str(info.st_dev), "file_id": str(info.st_ino)}
+
+
+def _validated_sqlite_database(path_value: str, expected_identity: dict | None = None) -> tuple[Path, dict[str, str]]:
+    path = local_path(path_value, directory=False, suffixes=SQLITE_SUFFIXES)
+    identity = _sqlite_identity(path)
+    if expected_identity is not None and identity != expected_identity:
+        raise ValueError("The SQLite database changed identity; remove and add it again.")
+    return path, identity
+
+
+def _choose_sqlite_database() -> str | None:
+    import tkinter
+    from tkinter import filedialog
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        selected = filedialog.askopenfilename(
+            parent=root, title="Choose a SQLite database FalconBroom may read",
+            filetypes=[("SQLite databases", "*.db *.sqlite *.sqlite3")],
+        )
+        return selected or None
+    finally:
+        root.destroy()
 
 
 class PairRequest(BaseModel):
@@ -170,6 +211,10 @@ class PairRequest(BaseModel):
     access_token: str
     account_id: str
     device_name: str
+
+
+class SQLiteSnapshotRequest(BaseModel):
+    table_name: str
 
 
 app = FastAPI(title="FalconBroom Local Folder Helper", docs_url=None, redoc_url=None, openapi_url=None)
@@ -219,6 +264,9 @@ def status():
         "pairing_code": _PAIR_CODE if not paired and time.time() < _PAIR_EXPIRES else None,
         "pairing_expires_at": datetime.fromtimestamp(_PAIR_EXPIRES, timezone.utc).isoformat(),
         "folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]],
+        "sqlite_databases": [
+            {"id": item["id"], "name": item["name"]} for item in config["sqlite_databases"]
+        ],
         "last_error": _LAST_ERROR or None,
     }
 
@@ -289,6 +337,18 @@ def folders():
     return {"folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]]}
 
 
+@app.get("/v1/sqlite-databases")
+def sqlite_databases():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding a SQLite database.")
+    return {
+        "databases": [
+            {"id": item["id"], "name": item["name"]} for item in config["sqlite_databases"]
+        ]
+    }
+
+
 @app.post("/v1/unpair")
 def unpair():
     config = _read_config()
@@ -302,6 +362,7 @@ def unpair():
     config.pop("api_url", None)
     config.pop("account_id", None)
     config["folders"] = []
+    config["sqlite_databases"] = []
     config["stability"] = {}
     config["pending"] = {}
     config["seen"] = {}
@@ -328,6 +389,125 @@ async def add_folder():
     _write_config(config)
     await _register_folders(config)
     return {"folder": {"id": folder_id, "name": folder.name}}
+
+
+@app.post("/v1/sqlite-databases")
+async def add_sqlite_database():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding a SQLite database.")
+    selected = await asyncio.to_thread(_choose_sqlite_database)
+    if not selected:
+        return {"cancelled": True}
+    try:
+        database, identity = _validated_sqlite_database(selected)
+        tables = await asyncio.to_thread(workflow_sqlite.list_tables, str(database))
+    except (ValueError, workflow_sqlite.workflow_schedule_files.ScheduleFileError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    database_id = uuid4().hex
+    config["sqlite_databases"].append({
+        "id": database_id, "name": database.name, "path": str(database),
+        "identity": identity,
+    })
+    _write_config(config)
+    await _register_sqlite_databases(config)
+    return {"database": {"id": database_id, "name": database.name, "tables": tables}}
+
+
+@app.get("/v1/sqlite-databases/{database_id}/tables")
+def sqlite_database_tables(database_id: str):
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before reading a SQLite database.")
+    if not re.fullmatch(r"[0-9a-f]{32}", database_id):
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    record = next((item for item in config["sqlite_databases"] if item["id"] == database_id), None)
+    if not record:
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    try:
+        database, _ = _validated_sqlite_database(record["path"], record["identity"])
+        tables = workflow_sqlite.list_tables(str(database))
+    except (ValueError, workflow_sqlite.workflow_schedule_files.ScheduleFileError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {"tables": tables}
+
+
+@app.post("/v1/sqlite-databases/{database_id}/snapshot")
+async def snapshot_sqlite_database(database_id: str, spec: SQLiteSnapshotRequest):
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before reading a SQLite database.")
+    if not re.fullmatch(r"[0-9a-f]{32}", database_id):
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    record = next((item for item in config["sqlite_databases"] if item["id"] == database_id), None)
+    if not record:
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    try:
+        database, _ = _validated_sqlite_database(record["path"], record["identity"])
+        data = await asyncio.to_thread(workflow_sqlite.snapshot, str(database), spec.table_name)
+    except (ValueError, workflow_sqlite.workflow_schedule_files.ScheduleFileError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    filename = f"{Path(record['name']).stem}_{re.sub(r'[^A-Za-z0-9_-]', '_', spec.table_name)[:80]}.csv"
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            response = await client.post(
+                f"{config['api_url']}/desktop/local-folder-helper/upload",
+                headers=_headers(config),
+                files={"file": (filename, data, "text/csv")},
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not upload the SQLite table snapshot") from error
+    if not response.is_success:
+        try:
+            detail = response.json().get("detail", "Could not upload the SQLite table snapshot")
+        except ValueError:
+            detail = "Could not upload the SQLite table snapshot"
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    uploaded = response.json()
+    return {"path": uploaded["path"], "name": filename}
+
+
+@app.delete("/v1/sqlite-databases/{database_id}")
+async def remove_sqlite_database(database_id: str):
+    config = _read_config()
+    if not re.fullmatch(r"[0-9a-f]{32}", database_id):
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    if not any(item["id"] == database_id for item in config["sqlite_databases"]):
+        raise HTTPException(status_code=404, detail="SQLite database not found")
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before removing a SQLite database.")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.delete(
+                f"{config['api_url']}/desktop/local-folder-helper/sqlite-databases/{database_id}",
+                headers=_headers(config),
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not reach the FalconBroom account service") from error
+    if not response.is_success:
+        try:
+            detail = response.json().get("detail", "Could not remove this SQLite database")
+        except ValueError:
+            detail = "Could not remove this SQLite database"
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    paused = set(response.json().get("paused_schedules", []))
+    config["sqlite_databases"] = [
+        item for item in config["sqlite_databases"] if item["id"] != database_id
+    ]
+    config["stability"] = {
+        key: value for key, value in config["stability"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["seen"] = {
+        key: value for key, value in config["seen"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["pending"] = {
+        key: value for key, value in config["pending"].items()
+        if value.get("schedule_id") not in paused
+    }
+    _write_config(config)
+    return {"removed": True, "paused_schedules": sorted(paused)}
 
 
 @app.delete("/v1/folders/{folder_id}")
@@ -382,18 +562,174 @@ async def _register_folders(config: dict) -> None:
         raise RuntimeError("Could not register monitored folders with the account service")
 
 
-async def _upload_snapshot(client: httpx.AsyncClient, config: dict, path: Path) -> str:
-    data = read_local_input(str(path))
-    response = await client.post(
-        f"{config['api_url']}/desktop/local-folder-helper/upload",
-        headers=_headers(config),
-        files={"file": (path.name, data, "application/octet-stream")},
-    )
+async def _register_sqlite_databases(config: dict) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.put(
+            f"{config['api_url']}/desktop/local-folder-helper/sqlite-databases",
+            headers=_headers(config),
+            json={"databases": [{"id": item["id"], "name": item["name"]}
+                                for item in config["sqlite_databases"]]},
+        )
     if not response.is_success:
-        detail = response.json().get("detail", "")
+        raise RuntimeError("Could not register SQLite databases with the account service")
+
+
+async def _upload_snapshot_data(
+    client: httpx.AsyncClient, config: dict, filename: str, data: bytes, allow_large_csv: bool = False,
+) -> str:
+    if allow_large_csv:
+        response = await client.post(
+            f"{config['api_url']}/desktop/local-folder-helper/upload-large-input",
+            headers={**_headers(config), "X-FalconBroom-Filename": quote(filename, safe="")},
+            content=data,
+        )
+    else:
+        response = await client.post(
+            f"{config['api_url']}/desktop/local-folder-helper/upload",
+            headers=_headers(config),
+            files={"file": (filename, data, "application/octet-stream")},
+        )
+    if not response.is_success:
+        try:
+            detail = response.json().get("detail", "")
+        except ValueError:
+            detail = ""
         raise RuntimeError(detail or "Could not upload a monitored input")
     result = response.json()
     return result["path"]
+
+
+async def _file_chunks(path: Path, expected_hash: str):
+    digest = hashlib.sha256()
+    digest.update(path.name.casefold().encode("utf-8") + b"\0")
+    with path.open("rb") as source:
+        while True:
+            chunk = await asyncio.to_thread(source.read, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            yield chunk
+    if digest.hexdigest() != expected_hash:
+        raise RuntimeError(f"{path.name} changed while it was being uploaded")
+
+
+async def _upload_snapshot(
+    client: httpx.AsyncClient, config: dict, path: Path, allow_large_csv: bool = False,
+    expected_hash: str | None = None,
+) -> str:
+    if allow_large_csv:
+        if expected_hash is None:
+            raise ValueError("Large monitored uploads require a verified file fingerprint")
+        response = await client.post(
+            f"{config['api_url']}/desktop/local-folder-helper/upload-large-input",
+            headers={**_headers(config), "X-FalconBroom-Filename": quote(path.name, safe="")},
+            content=_file_chunks(path, expected_hash),
+        )
+        if not response.is_success:
+            try:
+                detail = response.json().get("detail", "")
+            except ValueError:
+                detail = ""
+            raise RuntimeError(detail or "Could not upload a monitored input")
+        return response.json()["path"]
+    data = read_local_input(str(path))
+    return await _upload_snapshot_data(client, config, path.name, data)
+
+
+def _large_file_fingerprint(path: Path, name: str) -> str:
+    digest = hashlib.sha256()
+    digest.update(name.casefold().encode("utf-8") + b"\0")
+    with path.open("rb") as source:
+        while True:
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sqlite_stat_fingerprint(path: Path) -> str:
+    state = []
+    for candidate in (path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            state.append((candidate.name, None))
+            continue
+        if (not stat.S_ISREG(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError("A SQLite database or journal is redirected or unavailable")
+        state.append((candidate.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return hashlib.sha256(repr(state).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+async def _process_sqlite_schedule(client: httpx.AsyncClient, config: dict, schedule: dict) -> None:
+    schedule_id = schedule["id"]
+    work_key = f"{schedule_id}:sqlite-tables"
+    databases = {item["id"]: item for item in config["sqlite_databases"]}
+    sources = sorted(schedule.get("sources", []), key=lambda source: source["input_index"])
+    for pending_key, pending in list(config["pending"].items()):
+        if pending.get("schedule_id") == schedule_id:
+            await _submit_pending(client, config, pending_key, pending)
+            return
+    selected = []
+    stat_parts = []
+    for source in sources:
+        database = databases.get(source.get("database_id"))
+        if not database:
+            raise RuntimeError("A scheduled SQLite database is no longer configured in this helper")
+        path, _ = _validated_sqlite_database(database["path"], database["identity"])
+        stat_fingerprint = _sqlite_stat_fingerprint(path)
+        selected.append((int(source["input_index"]), database, path, source["table_name"], stat_fingerprint))
+        stat_parts.append(f"{source['input_index']}:{source['table_name']}:{stat_fingerprint}")
+    stat_fingerprint = hashlib.sha256("\0".join(stat_parts).encode("utf-8")).hexdigest()
+    previous = config["seen"].get(work_key)
+    if isinstance(previous, dict) and previous.get("stat_fingerprint") == stat_fingerprint:
+        return
+    stability = config.get("stability", {}).get(work_key)
+    now = time.time()
+    if not stability or stability.get("stat_fingerprint") != stat_fingerprint:
+        config.setdefault("stability", {})[work_key] = {
+            "stat_fingerprint": stat_fingerprint, "first_seen": now,
+        }
+        _write_config(config)
+        return
+    if now - stability["first_seen"] < SETTLE_SECONDS:
+        return
+
+    input_paths = {}
+    input_names = []
+    content_parts = []
+    for index, database, path, table_name, before in selected:
+        data = await asyncio.to_thread(workflow_sqlite.snapshot, str(path), table_name)
+        if _sqlite_stat_fingerprint(path) != before:
+            config["stability"].pop(work_key, None)
+            _write_config(config)
+            return
+        filename = f"{Path(database['name']).stem}_{re.sub(r'[^A-Za-z0-9_-]', '_', table_name)[:80]}.csv"
+        input_paths[str(index)] = await _upload_snapshot_data(client, config, filename, data)
+        input_names.append(filename)
+        content_parts.append(hashlib.sha256(
+            f"{index}:{table_name}".encode("utf-8") + b"\0" + data
+        ).hexdigest())
+    fingerprint = hashlib.sha256("\0".join(content_parts).encode("ascii")).hexdigest()
+    if isinstance(previous, dict) and previous.get("content_fingerprint") == fingerprint:
+        config["seen"][work_key] = {
+            "content_fingerprint": fingerprint, "stat_fingerprint": stat_fingerprint,
+        }
+        config["stability"].pop(work_key, None)
+        _write_config(config)
+        return
+    pending_key = work_key
+    pending = {
+        "schedule_id": schedule_id, "key": "sqlite-tables", "fingerprint": fingerprint,
+        "stat_fingerprint": stat_fingerprint, "input_paths": input_paths, "input_names": input_names,
+    }
+    config["pending"][pending_key] = pending
+    _write_config(config)
+    await _submit_pending(client, config, pending_key, pending)
+    config["stability"].pop(work_key, None)
+    _write_config(config)
 
 
 async def _submit_pending(client: httpx.AsyncClient, config: dict, key: str, pending: dict) -> bool:
@@ -425,6 +761,12 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
     sources = sorted(schedule.get("sources", []), key=lambda source: source["input_index"])
     if not sources:
         return
+    source_kinds = {source.get("kind", "folder") for source in sources}
+    if source_kinds == {"sqlite"}:
+        return await _process_sqlite_schedule(client, config, schedule)
+    if source_kinds != {"folder"}:
+        raise RuntimeError("A local-helper schedule contains unsupported or mixed source types")
+    large_csv = schedule.get("large_csv_inputs") is True
     folder_records = {item["id"]: item for item in config["folders"]}
     entries_by_index = {}
     for source in sources:
@@ -432,7 +774,7 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
         if not folder_record:
             raise RuntimeError("A scheduled folder is no longer configured in this helper")
         folder, _ = _validated_folder(folder_record["path"], folder_record["identity"])
-        entries_by_index[int(source["input_index"])] = _folder_entries(folder)
+        entries_by_index[int(source["input_index"])] = _folder_entries(folder, allow_large_csv=large_csv)
     if 0 not in entries_by_index:
         raise RuntimeError("Local-folder schedules require a monitored main folder")
 
@@ -474,13 +816,19 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
 
         content_hashes = []
         for index, path, before in selected:
-            content = read_local_input(str(path))
+            if large_csv:
+                content_hash = _large_file_fingerprint(path, path.name)
+            else:
+                content = read_local_input(str(path))
             after = path.stat()
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise RuntimeError(f"{path.name} changed while it was being scanned")
-            content_hashes.append(hashlib.sha256(
-                path.name.casefold().encode("utf-8") + b"\0" + content
-            ).hexdigest())
+            if large_csv:
+                content_hashes.append(content_hash)
+            else:
+                content_hashes.append(hashlib.sha256(
+                    path.name.casefold().encode("utf-8") + b"\0" + content
+                ).hexdigest())
         fingerprint = hashlib.sha256("\0".join(content_hashes).encode("ascii")).hexdigest()
         if isinstance(previous, dict) and previous.get("content_fingerprint") == fingerprint:
             config["seen"][work_key] = {
@@ -491,8 +839,14 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
             continue
         input_paths = {}
         input_names = []
-        for index, path, _ in selected:
-            input_paths[str(index)] = await _upload_snapshot(client, config, path)
+        for (index, path, before), content_hash in zip(selected, content_hashes):
+            input_paths[str(index)] = await _upload_snapshot(
+                client, config, path, allow_large_csv=large_csv,
+                expected_hash=content_hash if large_csv else None,
+            )
+            uploaded_stat = path.stat()
+            if (before.st_size, before.st_mtime_ns) != (uploaded_stat.st_size, uploaded_stat.st_mtime_ns):
+                raise RuntimeError(f"{path.name} changed while it was being uploaded")
             input_names.append(path.name)
         pending_item = {
             "schedule_id": schedule_id,
@@ -513,6 +867,7 @@ async def _sync_once() -> None:
     if not config.get("device_id"):
         return
     await _register_folders(config)
+    await _register_sqlite_databases(config)
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.get(
             f"{config['api_url']}/desktop/local-folder-helper/schedules",

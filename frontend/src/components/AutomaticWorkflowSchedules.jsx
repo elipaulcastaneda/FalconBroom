@@ -3,11 +3,16 @@ import { BACKEND } from '../config'
 import { workflowOperations } from '../workflowOperations.mjs'
 import { workflowHistoryTarget } from '../workflowPresentation.mjs'
 import {
+  chooseLocalSQLiteDatabaseForHelper,
   chooseLocalFolderForHelper,
   getLocalFolderHelperFolders,
   getLocalFolderHelperStatus,
+  getLocalSQLiteHelperDatabases,
+  getLocalSQLiteHelperTables,
   pairLocalFolderHelper,
   removeLocalFolderHelperFolder,
+  removeLocalSQLiteHelperDatabase,
+  snapshotLocalSQLiteHelperTable,
   unpairLocalFolderHelper,
 } from '../localFolderHelper.mjs'
 
@@ -247,6 +252,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const [browserVaultFiles, setBrowserVaultFiles] = useState([])
   const [helperStatus, setHelperStatus] = useState(null)
   const [helperFolders, setHelperFolders] = useState([])
+  const [helperDatabases, setHelperDatabases] = useState([])
   const [helperError, setHelperError] = useState('')
   const [helperBusy, setHelperBusy] = useState(false)
   const [firstDue, setFirstDue] = useState('')
@@ -297,15 +303,21 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       const status = await getLocalFolderHelperStatus()
       setHelperStatus(status)
       if (status.paired) {
-        const result = await getLocalFolderHelperFolders()
-        setHelperFolders(result.folders || [])
+        const [folderResult, databaseResult] = await Promise.all([
+          getLocalFolderHelperFolders(),
+          getLocalSQLiteHelperDatabases(),
+        ])
+        setHelperFolders(folderResult.folders || [])
+        setHelperDatabases(databaseResult.databases || [])
       } else {
         setHelperFolders([])
+        setHelperDatabases([])
       }
       setHelperError('')
     } catch (error) {
       setHelperStatus(null)
       setHelperFolders([])
+      setHelperDatabases([])
       setHelperError(error.message || String(error))
     }
   }
@@ -333,6 +345,34 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     try {
       const result = await chooseLocalFolderForHelper()
       if (!result.cancelled) await refreshLocalHelper()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function addHelperSQLiteDatabase() {
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      const result = await chooseLocalSQLiteDatabaseForHelper()
+      if (!result.cancelled) await refreshLocalHelper()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function removeHelperSQLiteDatabase(database) {
+    if (!window.confirm(`Remove "${database.name}" from this helper? Schedules using it will be paused; queued table snapshots remain in your account vault.`)) return
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      await removeLocalSQLiteHelperDatabase(database.id)
+      await refreshLocalHelper()
+      onSchedulesChanged()
     } catch (error) {
       setHelperError(error.message || String(error))
     } finally {
@@ -462,10 +502,14 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   async function uploadBrowserFiles(fileList) {
     const files = Array.from(fileList || [])
     if (!files.length) return
-    const supported = files.filter(file => /\.(csv|tsv|xlsx)$/i.test(file.name))
-    const skipped = files.filter(file => !supported.includes(file))
+    const recognized = files.filter(file => /\.(csv|tsv|xlsx)$/i.test(file.name))
+    const supported = recognized.filter(file => file.size <= 20 * 1024 * 1024)
+    const largeFiles = recognized.filter(file => file.size > 20 * 1024 * 1024)
+    const skipped = files.filter(file => !recognized.includes(file))
     if (!supported.length) {
-      setError(skipped.length ? `No supported files selected. Skipped: ${skipped.map(file => file.name).join(', ')}.` : 'Choose CSV, TSV, or XLSX files.')
+      setError(largeFiles.length
+        ? `Files over 20 MiB require the large CSV/TSV upload control: ${largeFiles.map(file => file.name).join(', ')}.`
+        : skipped.length ? `No supported files selected. Skipped: ${skipped.map(file => file.name).join(', ')}.` : 'Choose CSV, TSV, or XLSX files.')
       return
     }
     setBusy(true)
@@ -504,10 +548,60 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       const details = [
         uploaded.length ? `Uploaded ${uploaded.length} file(s) to the account vault.` : '',
         skipped.length ? `Skipped unsupported files: ${skipped.map(file => file.name).join(', ')}.` : '',
+        largeFiles.length ? `Skipped files over 20 MiB: ${largeFiles.map(file => file.name).join(', ')}. Use the large CSV/TSV upload control for those files.` : '',
         failures.length ? `Upload failures: ${failures.join('; ')}.` : '',
       ].filter(Boolean).join(' ')
       setMessage(details)
       if (!uploaded.length && failures.length) setError(details)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function uploadLargeBrowserFile(file) {
+    if (!workflow?.id) {
+      setError('Choose an approved workflow before uploading a large CSV/TSV input.')
+      return
+    }
+    if (!file || !/\.(csv|tsv)$/i.test(file.name)) {
+      setError('Choose a CSV or TSV file.')
+      return
+    }
+    if (!file.size) {
+      setError('Choose a non-empty CSV or TSV file.')
+      return
+    }
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const response = await request(
+        `${BACKEND}/desktop/reusable-workflows/${encodeURIComponent(workflow.id)}/upload-large-input`,
+        {
+          method: 'POST',
+          headers: { 'X-FalconBroom-Filename': encodeURIComponent(file.name) },
+          body: file,
+        },
+      )
+      if (!response.ok) {
+        let detail = ''
+        try { detail = (await response.json())?.detail || '' } catch {}
+        throw new Error(detail || `Large input upload failed (${response.status})`)
+      }
+      const result = await response.json()
+      if (typeof result.path !== 'string' || !result.path) throw new Error('Upload returned no vault path.')
+      const uploaded = { path: result.path, name: result.name || file.name }
+      setBrowserVaultFiles(current => [...current.filter(item => item.path !== uploaded.path), uploaded])
+      setInputs(current => {
+        const next = [...current]
+        const targetIndex = next.findIndex(input =>
+          (input?.kind || 'vault') === 'vault' && !input?.path)
+        next[targetIndex < 0 ? 0 : targetIndex] = { ...next[targetIndex < 0 ? 0 : targetIndex], kind: 'vault', path: uploaded.path }
+        return next
+      })
+      setMessage(`Uploaded ${file.name} to the encrypted account vault. Enable large CSV/TSV mode when configuring this schedule.`)
+    } catch (error) {
+      setError(error.message || String(error))
     } finally {
       setBusy(false)
     }
@@ -538,7 +632,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         const kind = selected.kind || 'vault'
         const path = kind === 'vault'
           ? selected.path || currentInputs[index]?.path
-          : kind === 'helper_folder'
+          : kind === 'helper_folder' || kind === 'helper_sqlite'
             ? selected.sample_path || selected.path || currentInputs[index]?.path
             : selected.path
         if (!path) throw new Error(`Choose input ${index + 1}.`)
@@ -548,6 +642,13 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         )) {
           throw new Error(`Choose a folder from the paired helper for input ${index + 1}.`)
         }
+        if (kind === 'helper_sqlite' && (
+          !helperStatus?.device_id || selected.helper_device_id !== helperStatus.device_id
+          || !helperDatabases.some(database => database.id === selected.helper_database_id)
+          || !selected.table_name || !selected.sample_path
+        )) {
+          throw new Error(`Choose a paired SQLite database, table, and uploaded sample for input ${index + 1}.`)
+        }
         if (kind === 'folder' && (!selected.folderIdentity || !currentInputs[index]?.path)) {
           throw new Error(`Choose a folder and upload a sample for input ${index + 1}.`)
         }
@@ -556,6 +657,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           kind, path, sample_path: path, helper_device_id: selected.helper_device_id,
           helper_folder_id: selected.helper_folder_id,
           sheet_name: (selected.sheet ?? currentInputs[index]?.sheet ?? '').trim() || null,
+        }
+        if (kind === 'helper_sqlite') return {
+          kind, path, sample_path: path, helper_device_id: selected.helper_device_id,
+          helper_database_id: selected.helper_database_id, table_name: selected.table_name,
+          sheet_name: null,
         }
         return { kind, path, sheet_name: (selected.sheet ?? currentInputs[index]?.sheet ?? '').trim() || null,
           ...(kind === 'sqlite' ? { table_name: selected.tableName } : {}),
@@ -887,11 +993,17 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
               <button type="button" disabled={helperBusy} onClick={() => removeHelperFolder(folder)}>Remove folder</button>
             </li>)}</ul>
             : <p>No local folders registered yet.</p>}
+          <button type="button" disabled={helperBusy} onClick={addHelperSQLiteDatabase}>Choose a SQLite database…</button>
+          {helperDatabases.length > 0
+            ? <ul>{helperDatabases.map(database => <li key={database.id}>{database.name}{' '}
+              <button type="button" disabled={helperBusy} onClick={() => removeHelperSQLiteDatabase(database)}>Remove database</button>
+            </li>)}</ul>
+            : <p>No SQLite databases registered yet.</p>}
         </div>
         : <button type="button" disabled={helperBusy || !helperStatus?.pairing_code || !helperAccountId} onClick={pairHelper}>Pair this computer</button>}
       {helperStatus?.last_error && <p role="alert">Helper status: {helperStatus.last_error}</p>}
       {helperError && <p role="alert">{helperError}</p>}
-      <p>Queued folder sets remain in the cloud vault until processed or skipped. Removing a helper pauses its schedules; it does not delete uploaded inputs or history.</p>
+      <p>Stable SQLite table snapshots and folder inputs are uploaded to the encrypted account vault. Removing a source pauses its schedules but does not delete queued snapshots, outputs or history.</p>
     </details>}
     <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain.{!webMode && ' Optional Windows notifications use a generic message that Windows may retain after sign-out.'}</p>
     {webMode && <div>
@@ -916,12 +1028,16 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             ref={element => { if (element) element.setAttribute('webkitdirectory', '') }}
             onChange={event => { uploadBrowserFiles(event.target.files); event.target.value = '' }} />
         </label>
-        <p>Scheduled runs use the uploaded copies in your encrypted account vault. Folder structure is not retained, FalconBroom does not watch your original files, and later local changes do not update these copies; upload changed files again to refresh them.</p>
+        <label>Upload a large CSV/TSV
+          <input type="file" accept=".csv,.tsv" disabled={busy || !workflow?.id}
+            onChange={event => { uploadLargeBrowserFile(event.target.files?.[0]); event.target.value = '' }} />
+        </label>
+        <p>Scheduled runs use uploaded copies in your encrypted account vault. Standard uploads are limited to 20 MiB. Large CSV/TSV uploads require the explicit large-input option below and are limited by current API memory and storage; available capacity can change. Folder structure is not retained and later local changes do not update uploaded copies.</p>
       </div>}
       {Array.from({ length: templates.length + 1 }, (_, index) => {
         const selected = inputs[index] || {}
         const kind = selected.kind || 'vault'
-        const path = kind === 'vault' || kind === 'helper_folder'
+        const path = kind === 'vault' || kind === 'helper_folder' || kind === 'helper_sqlite'
           ? selected.sample_path || selected.path || currentInputs[index]?.path : selected.path
         return <fieldset key={index}>
           <legend>Input {index + 1}{index ? ` (${templates[index - 1].left_key} to ${templates[index - 1].right_key})` : ' (main)'}</legend>
@@ -932,10 +1048,14 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
               sample_path: event.target.value === 'helper_folder' ? currentInputs[index]?.path || '' : '',
               helper_device_id: event.target.value === 'helper_folder' ? helperStatus?.device_id : undefined,
               helper_folder_id: '',
+              helper_database_id: '',
+              sqlite_tables: [],
+              table_name: '',
               sheet: event.target.value === 'vault' || event.target.value === 'helper_folder' ? null : '',
             })}>
               <option value="vault">Use the uploaded vault input above</option>
               {browserMode && helperStatus?.paired && helperFolders.length > 0 && <option value="helper_folder">Monitor a folder with the local helper</option>}
+              {browserMode && helperStatus?.paired && helperDatabases.length > 0 && <option value="helper_sqlite">Monitor a SQLite table with the local helper</option>}
               {!webMode && <option value="local">Use an exact local file</option>}
               {!webMode && <option value="folder">Scan a local folder</option>}
               {!webMode && <option value="sqlite">Read a SQLite table</option>}
@@ -972,6 +1092,53 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             </label>
             <p>Each stable file set is uploaded and queued separately. Joined folder inputs match filenames (without extension), ignoring case. Every schedule input must come from a folder on this paired helper.</p>
           </div>}
+          {browserMode && kind === 'helper_sqlite' && <div>
+            <label>Monitored SQLite database
+              <select value={selected.helper_database_id || ''} disabled={busy} onChange={async event => {
+                const databaseId = event.target.value
+                updateInput(index, {
+                  helper_device_id: helperStatus?.device_id,
+                  helper_database_id: databaseId,
+                  sqlite_tables: [],
+                  table_name: '',
+                  path: '',
+                  sample_path: '',
+                })
+                if (!databaseId) return
+                try {
+                  const result = await getLocalSQLiteHelperTables(databaseId)
+                  updateInput(index, { sqlite_tables: result.tables || [] })
+                } catch (error) {
+                  setError(error.message || String(error))
+                }
+              }}>
+                <option value="">Choose a registered database</option>
+                {helperDatabases.map(database => <option key={database.id} value={database.id}>{database.name}</option>)}
+              </select>
+            </label>
+            <label>Table
+              <select value={selected.table_name || ''} disabled={busy || !selected.helper_database_id}
+                onChange={event => updateInput(index, { table_name: event.target.value, path: '', sample_path: '' })}>
+                <option value="">Choose a table</option>
+                {(selected.sqlite_tables || []).map(table => <option key={table} value={table}>{table}</option>)}
+              </select>
+            </label>
+            <button type="button" disabled={busy || !selected.helper_database_id || !selected.table_name}
+              onClick={async () => {
+                setBusy(true)
+                setError('')
+                try {
+                  const result = await snapshotLocalSQLiteHelperTable(selected.helper_database_id, selected.table_name)
+                  updateInput(index, { path: result.path, sample_path: result.path })
+                  setBrowserVaultFiles(current => [...current.filter(file => file.path !== result.path), { path: result.path, name: result.name }])
+                } catch (error) {
+                  setError(error.message || String(error))
+                } finally {
+                  setBusy(false)
+                }
+              }}>Upload table sample to vault</button>
+            <p>The helper reads the selected table read-only and uploads a CSV snapshot, not the database file. Changed database snapshots are queued for the next scheduled run; SQLite databases and journals are each limited to 100 MiB, and table snapshots to 20 MiB.</p>
+          </div>}
           {kind === 'local' && <button disabled={busy} onClick={() => chooseInput(index)}>Choose local file</button>}
           {kind === 'sqlite' && <div>
             <button disabled={busy} onClick={() => chooseSQLite(index)}>Choose SQLite database</button>
@@ -986,7 +1153,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             {selected.folderIdentity && <p>Volume: {selected.folderIdentity.volume}; folder ID: {selected.folderIdentity.file_id}.</p>}
           </div>}
           <p>{path || (kind === 'vault' ? 'Upload this input above first.' : 'No local file selected.')}</p>
-          {kind !== 'sqlite' && <label>Worksheet name for XLSX (if needed)
+          {kind !== 'sqlite' && kind !== 'helper_sqlite' && <label>Worksheet name for XLSX (if needed)
             <input value={selected.sheet ?? currentInputs[index]?.sheet ?? ''} disabled={busy}
               onChange={event => updateInput(index, { sheet: event.target.value })} />
           </label>}
@@ -1028,8 +1195,8 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       <fieldset className="workflow-schedule-group">
       <legend>3. Optional processing and warnings</legend>
       <label><input type="checkbox" checked={allowExtra} disabled={busy} onChange={event => { setAllowExtra(event.target.checked); setConfirm(false) }} /> Allow additional input columns to appear in the output</label>
-      {!webMode && <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow large scheduled CSV/TSV inputs up to 100 MiB</label>}
-      {!webMode && largeCsvInputs && <p>One local file or folder only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. Output remains limited to 20 MiB; inputs are limited to 100,000 rows, 200 columns, one million cells and 1 MiB of CSV headers. Memory requirements increase with input size; the worker is limited to 256 MiB and the vault needs 512 MiB of free space. Input is plaintext in memory and local pipes; the worker is not a security sandbox. Other formats retain their existing limits.</p>}
+      <label><input type="checkbox" checked={largeCsvInputs} disabled={busy} onChange={event => { setLargeCsvInputs(event.target.checked); setConfirm(false) }} /> Allow resource-limited large CSV/TSV schedules</label>
+      {largeCsvInputs && <p>One CSV/TSV input only; no joins, branches or quality rules. Only trim, rename, drop column and delete row steps are supported. The API calculates input and output capacity from currently available memory, commit and vault storage; it can change between upload and run. Inputs remain limited to 100,000 rows, 200 columns and one million cells, with a 1 MiB header limit and a time-limited worker. Large inputs are uploaded to and processed by the cloud service; they are encrypted at rest, not end-to-end encrypted. Other formats retain their existing limits.</p>}
       {templates.length > 0 && <label><input type="checkbox" checked={warnUnmatched} disabled={busy} onChange={event => setWarnUnmatched(event.target.checked)} /> Warn when saved joins contain rows with no matching key</label>}
       {!workflow.branch_graph && <div>
         <label>Output key for a change report (optional) <input value={incrementalKey} disabled={busy} onChange={event => setIncrementalKey(event.target.value)} /></label>
@@ -1117,7 +1284,9 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.inputs.map((input, index) => {
           const helperSource = schedule.local_helper?.sources?.find(source => source.input_index === index)
           return <div key={index}>Input {index + 1}: {helperSource
-            ? `monitored folder ${helperSource.name}`
+            ? helperSource.kind === 'sqlite'
+              ? `monitored SQLite table ${helperSource.database_name}.${helperSource.table_name}`
+              : `monitored folder ${helperSource.name}`
             : input.kind === 'local' ? 'local file' : input.kind === 'folder' ? 'local folder' : input.kind === 'sqlite' ? 'SQLite database' : 'vault input'}
             {!helperSource && ` ${input.path}`}{input.sheet_name ? `, sheet ${input.sheet_name}` : ''}{input.table_name ? `, table ${input.table_name}` : ''}
           </div>
@@ -1161,7 +1330,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.last_connection && <div>Latest lineage: upstream schedule {schedule.last_connection.upstream_schedule_id}, run {schedule.last_connection.upstream_run_id}, output {schedule.last_connection.output_name || 'single output'}.</div>}
         {schedule.last_result?.status === 'schema_review_required' && <div id={`schema-review-${schedule.id}`}><SchemaApproval schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} /></div>}
         {schedule.freshness_hours && <div>Freshness threshold: {schedule.freshness_hours} hours (local inputs only).</div>}
-        {schedule.large_csv_inputs && <div>Large CSV/TSV mode: input up to 100 MiB; output up to 20 MiB.</div>}
+        {schedule.large_csv_inputs && <div>Large CSV/TSV mode: input and output are limited by current API memory and storage, plus row, column, cell and worker-time safeguards.</div>}
         {schedule.incremental_key && <div>Change report key: {schedule.incremental_key}</div>}
         {schedule.freshness_alert && <div role="alert">Input freshness warning: {schedule.freshness_alert.issues.map(issue => `input ${issue.input}: ${issue.status.replaceAll('_', ' ')}`).join('; ')}.</div>}
         <ReconciliationReview schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} />

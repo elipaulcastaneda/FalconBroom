@@ -55,12 +55,36 @@ export function getLocalFolderHelperFolders() {
   return helperRequest('/v1/folders')
 }
 
+export function getLocalSQLiteHelperDatabases() {
+  return helperRequest('/v1/sqlite-databases')
+}
+
 export function chooseLocalFolderForHelper() {
   return helperRequest('/v1/folders', { method: 'POST' })
 }
 
+export function chooseLocalSQLiteDatabaseForHelper() {
+  return helperRequest('/v1/sqlite-databases', { method: 'POST' })
+}
+
+export function getLocalSQLiteHelperTables(databaseId) {
+  return helperRequest(`/v1/sqlite-databases/${encodeURIComponent(databaseId)}/tables`)
+}
+
+export function snapshotLocalSQLiteHelperTable(databaseId, tableName) {
+  return helperRequest(`/v1/sqlite-databases/${encodeURIComponent(databaseId)}/snapshot`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ table_name: tableName }),
+  })
+}
+
 export function removeLocalFolderHelperFolder(folderId) {
   return helperRequest(`/v1/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' })
+}
+
+export function removeLocalSQLiteHelperDatabase(databaseId) {
+  return helperRequest(`/v1/sqlite-databases/${encodeURIComponent(databaseId)}`, { method: 'DELETE' })
 }
 
 export function unpairLocalFolderHelper() {

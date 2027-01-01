@@ -8,6 +8,7 @@ from .workflow_local_paths import (
     INPUT_SUFFIXES,
     MAX_BYTES,
     ScheduleFileError,
+    _check_open_file,
     local_path,
     read_local_input,
 )
@@ -17,11 +18,12 @@ def read_input(value: str, *, allow_large_csv: bool = False, resource_check=None
     if not isinstance(value, str):
         local_path(value, directory=False)
     suffix = Path(value).suffix.lower()
-    limit = (workflow_large_inputs.MAX_INPUT_BYTES
-             if allow_large_csv and suffix in {".csv", ".tsv"} else MAX_BYTES)
-    label = "100" if limit != MAX_BYTES else "20"
+    large_csv = allow_large_csv and suffix in {".csv", ".tsv"}
+    limit = None if large_csv else MAX_BYTES
     try:
-        return read_local_input(value, limit=limit, limit_label=label, resource_check=resource_check)
+        if large_csv and resource_check is None:
+            raise ScheduleFileError("Could not check the current device resource budget.")
+        return read_local_input(value, limit=limit, resource_check=resource_check)
     except strict_workflow.WorkflowValidationError as error:
         raise ScheduleFileError(str(error)) from error
 
@@ -34,8 +36,6 @@ def folder_identity(folder: str) -> dict:
 
 
 def deliver(folder: str, filename: str, data: bytes, identity: dict, temporary_name: str | None = None) -> str:
-    if len(data) > MAX_BYTES:
-        raise ScheduleFileError("Output exceeds the 20 MiB local delivery limit.")
     try:
         return workflow_delivery_windows.publish(folder, filename, data, identity, temporary_name or f".falconbroom-{uuid.uuid4().hex}.tmp")
     except (workflow_delivery_windows.DeliveryError, OSError) as error:

@@ -7,14 +7,28 @@ lets the existing cloud worker process queued snapshots on the schedule's next
 run. It is optional and does not change the desktop app.
 
 The helper currently supports Windows only. It scans files directly inside
-each selected folder (not subfolders), accepts files up to 20 MiB, and waits
-until file size and modification time have remained stable for 60 seconds.
-Files in joined input folders are paired by filename stem, without regard to
-case. Every input in one helper schedule must come from folders registered on
-the same helper. The helper polls every 15 seconds; a detected snapshot is
-queued in the cloud, but does not run until the schedule is due and the
-persistent workflow worker is available. Changing or deleting the original
-file does not alter a snapshot already uploaded.
+each selected folder (not subfolders), accepts files up to 20 MiB normally,
+and waits until file size and modification time have remained stable for 60
+seconds. In the schedule's **Large CSV/TSV mode**, it accepts CSV/TSV files
+without a fixed byte-size limit and streams them to the API. The API calculates
+upload and run capacity from currently available server memory, commit and
+storage; capacity can change and the API can reject uploads or runs. That mode
+allows one input and the row, column, cell, transformation and worker-time
+restrictions described in the browser guide. Files in joined input folders
+are paired by filename stem, without regard to case, and cannot be combined
+with the large mode. Every input in one helper schedule must come from folders
+registered on the same helper. The helper polls every 15 seconds; a detected
+snapshot is queued in the cloud, but does not run until the schedule is due
+and the persistent workflow worker is available. Changing or deleting the
+original file does not alter a snapshot already uploaded.
+
+The helper can also monitor selected tables in local SQLite databases. It
+opens the database read-only, supports `.db`, `.sqlite` and `.sqlite3` files
+up to 100 MiB (and a write-ahead log up to 100 MiB), and creates a CSV table
+snapshot limited to 20 MiB, 100,000 rows and 1,000,000 cells. SQLite tables
+cannot be mixed with monitored folders in one helper schedule. The database
+stays on the computer, but the selected table snapshot is uploaded to the
+account vault for cloud processing.
 
 ## Install and pair
 
@@ -64,6 +78,17 @@ file does not alter a snapshot already uploaded.
    same paired helper. Confirm the schedule appears in FalconBroom and that a
    synthetic changed file is uploaded and eventually processed before relying
    on real data.
+7. To monitor SQLite, choose **Add a SQLite database…** in the helper
+   controls, select the database in the Windows picker, choose a table, and
+   upload its sample snapshot. Use that sample when configuring the schedule
+   input and select the same helper database and table. The helper waits for
+   the database and its journal files to remain stable, then uploads a new
+   snapshot when the selected table's data changes. Verify with a synthetic
+   database first. Do not include both SQLite tables and monitored folders in
+   one helper schedule.
+8. For a large local CSV/TSV folder input, enable **Large CSV/TSV mode** on a
+   one-input schedule. The helper uploads the file to the account vault and
+   the cloud worker processes it; large-mode files are not processed locally.
 
 The browser sends the current Supabase access token to the helper only during
 explicit pairing. The helper stores its separate device credential in Windows

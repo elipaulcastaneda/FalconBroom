@@ -18,10 +18,18 @@ These notes describe source-tree functionality; integrations may require configu
   an exact local file, a local folder or an ordinary SQLite table. Folder
   scans ignore subfolders. SQLite reads a bounded CSV snapshot; its table
   ordering is unspecified and it may use a SQLite shared-memory file.
-- The optional 100 MiB mode is restricted to automatic schedules with one
-  local CSV/TSV file or folder and a limited set of steps. It does not raise
-  general Source, Joins, SQLite snapshot or manual-workflow limits. See
+- The desktop's optional large CSV/TSV mode is restricted to automatic
+  schedules with one local file or folder and a limited set of steps. Its input,
+  output and worker-memory budgets adapt to available device resources; row,
+  column, cell and CSV field-size safeguards remain. It does not raise general
+  Source, Joins, SQLite snapshot or manual-workflow limits. See
   [large scheduled inputs](workflow-testing.md#large-scheduled-csv-or-tsv-inputs).
+- In the browser, standard workflow uploads are stored in the account vault.
+  The optional Windows helper can read selected SQLite tables locally and
+  upload CSV snapshots for schedules; the database itself stays on the
+  computer. Large browser/helper CSV/TSV schedule inputs are streamed and
+  processed by the cloud worker. Their byte budgets depend on current server
+  resources; row, column, cell and workflow restrictions still apply.
 
 ## Google Drive authenticated fetches
 

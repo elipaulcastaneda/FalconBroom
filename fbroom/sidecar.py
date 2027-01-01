@@ -42,6 +42,19 @@ def _exit_when_parent_dies(pid: int):
 
 def main(argv=None):
     if (sys.argv[1:] if argv is None else argv) == ["--workflow-csv-worker"]:
+        if sys.platform.startswith("linux"):
+            import resource
+
+            try:
+                memory_limit = int(os.environ.pop("FALCONBROOM_CSV_WORKER_MEMORY_BYTES"))
+                cpu_limit = int(os.environ.pop("FALCONBROOM_CSV_WORKER_CPU_SECONDS"))
+            except (KeyError, ValueError) as error:
+                raise SystemExit("Large CSV worker resource limits are unavailable") from error
+            resource.setrlimit(resource.RLIMIT_AS, (memory_limit, memory_limit))
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit + 1))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            if hasattr(resource, "RLIMIT_NOFILE"):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
         from fbroom.workflow_csv_worker import main as worker_main
         return worker_main()
     parser = argparse.ArgumentParser(prog="falconbroom-backend")

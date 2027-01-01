@@ -143,7 +143,12 @@ Browser users can select CSV, TSV and XLSX files, including a folder's files,
 and upload them individually into the account vault. Folder structure is not
 retained. Automatic schedules use those uploaded copies; they do not watch the
 original local files or refresh when those files change. Upload updated files
-to use newer inputs. Completed workflow outputs can be downloaded normally,
+to use newer inputs. The opt-in large CSV/TSV mode accepts one input and
+calculates allowable upload and output sizes from current API memory, commit
+and vault storage rather than fixed byte ceilings. It rejects unsupported
+workflow features and still has row, column, cell and worker-time safeguards.
+A small Droplet may have little available capacity or reject a run.
+Completed workflow outputs can be downloaded normally,
 saved through Chrome's user-initiated Save as picker, or downloaded as a
 passphrase-protected AES-256 encrypted ZIP. Encrypted ZIP downloads require a
 passphrase of at least 20 characters and are generated only for the
@@ -156,8 +161,13 @@ For unattended monitoring of changing local folders, browser users may
 optionally install the separate Windows helper described in
 [`local-folder-helper.md`](./local-folder-helper.md). It snapshots supported
 files to the account vault; the cloud worker runs those uploaded snapshots.
-This optional helper does not change the desktop app. SQLite schedule inputs,
-local-folder delivery and Windows notifications remain desktop-only.
+The helper can also read selected local SQLite tables in read-only mode and
+upload CSV snapshots when those tables change. The database remains on the
+user's computer, but snapshot contents are sent to the cloud. It also streams
+single-input large CSV/TSV folder schedules to the API, which checks current
+cloud memory, commit and storage before accepting and processing them. These
+optional helper features do not change the desktop app.
+Local-folder delivery and Windows notifications remain desktop-only.
 
 Replacing an API container does not itself delete account workflow records,
 checkpoints, drafts, history, or uploaded files: these are stored under the
@@ -200,12 +210,14 @@ isolated hosted-project verification. Do not use production accounts for the
 failure/retry test.
 
 The browser build does not enable Windows vault recovery, direct local-folder
-delivery, SQLite scheduling or Windows notifications. The separate Windows
-helper supports monitored folders by uploading snapshots; it does not provide
-direct local delivery. Verify browser uploads, schedule selections, downloads,
-encrypted ZIP ownership and notification permission with synthetic accounts
-and data before enabling production users. Test optional helper installation,
-pairing, folder removal, queueing, revocation and schedule execution on a
+delivery or Windows notifications. SQLite schedules and monitored folders
+require the optional Windows helper, which uploads snapshots and does not
+provide direct local delivery. Large CSV/TSV schedule processing runs in the
+cloud worker. Verify standard and large uploads, SQLite table snapshots,
+schedule selections, downloads, encrypted ZIP ownership and notification
+permission with synthetic accounts and data before enabling production users.
+Test optional helper installation, pairing, SQLite and folder registration,
+snapshot queueing, removal, revocation and schedule execution on a
 non-production Windows account before enabling it for users. The privacy
 notice remains a draft; review the [security notes](security.md) and
 [customer privacy notice](customer-privacy-notice-draft.md) alongside this

@@ -366,7 +366,10 @@ if os.environ.get('ENV') == 'production':
         allow_origins=origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-FalconBroom-Expected-Account"],
+        allow_headers=[
+            "Authorization", "Content-Type", "X-FalconBroom-Expected-Account",
+            "X-FalconBroom-Filename",
+        ],
     )
 else:
     # Development: allow localhost and tauri schemes
@@ -2703,6 +2706,7 @@ class ReusableWorkflowAutomaticInputSpec(BaseModel):
     table_name: Optional[str] = None
     helper_device_id: Optional[str] = None
     helper_folder_id: Optional[str] = None
+    helper_database_id: Optional[str] = None
 
 
 class ReusableWorkflowAutomaticScheduleSpec(BaseModel):
@@ -2774,6 +2778,10 @@ class LocalFolderHelperPairSpec(BaseModel):
 
 class LocalFolderHelperFoldersSpec(BaseModel):
     folders: list[dict[str, str]]
+
+
+class LocalFolderHelperSQLiteDatabasesSpec(BaseModel):
+    databases: list[dict[str, str]]
 
 
 class LocalFolderHelperSnapshotSpec(BaseModel):
@@ -2854,6 +2862,10 @@ def _reusable_workflow_record(workflow_id: str, user: dict):
     return record
 
 
+def _check_large_schedule_resources(input_size=0):
+    return workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], input_size)
+
+
 def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[str] = None, *, sheets_only: bool = False, roots=None, allow_large_csv: bool = False):
     source = _require_owned_file(source_path, user, roots=roots)
     if source.suffix.lower() not in {".csv", ".tsv", ".xlsx", ".json", ".parquet"}:
@@ -2862,12 +2874,12 @@ def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[
     if source.exists() or not encrypted.is_file() or encrypted.is_symlink():
         raise HTTPException(status_code=409, detail="The input is not protected by the desktop vault")
     large_csv = allow_large_csv and source.suffix.lower() in {".csv", ".tsv"}
-    max_bytes = workflow_large_inputs.MAX_INPUT_BYTES if large_csv else 20 * 1024 * 1024
-    if encrypted.stat().st_size > max_bytes + 1024 * 1024:
+    if not large_csv and encrypted.stat().st_size > 20 * 1024 * 1024 + 1024 * 1024:
         raise HTTPException(status_code=413, detail="The input file exceeds the supported size")
     try:
+        limits = None
         if large_csv:
-            workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], encrypted.stat().st_size)
+            limits = workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], encrypted.stat().st_size)
         raw = desktop_vault.read_bytes(source)
         if source.suffix.lower() == ".xlsx":
             table = strict_workbook.list_sheets(raw) if sheets_only else strict_workbook.read_xlsx(raw, sheet_name)
@@ -2880,7 +2892,11 @@ def _reusable_workflow_input(source_path: str, user: dict, sheet_name: Optional[
                 table = strict_workflow.read_parquet(raw)
             else:
                 delimiter = "\t" if source.suffix.lower() == ".tsv" else ","
-                table = (workflow_large_inputs.inspect(raw, delimiter) if large_csv
+                table = (workflow_large_inputs.inspect(
+                    raw, delimiter, max_output_bytes=limits.max_output_bytes,
+                    worker_memory_bytes=limits.worker_memory_bytes,
+                    resource_paths=[UPLOAD_DIR, OUTPUTS_DIR],
+                ) if large_csv
                          else strict_workflow.read_csv(raw, delimiter=delimiter))
         return raw, table
     except strict_workflow.WorkflowValidationError as error:
@@ -4526,8 +4542,6 @@ def _read_reusable_workflow_output(run_id: str, name: str, request: Request):
 
 
 def _tracked_workflow_delivery(folder, filename, data, identity, user):
-    if len(data) > workflow_schedule_files.MAX_BYTES:
-        raise workflow_schedule_files.ScheduleFileError("Output exceeds the 20 MiB local delivery limit.")
     if workflow_schedule_files.folder_identity(folder) != identity:
         raise workflow_schedule_files.ScheduleFileError("The destination folder has changed. Choose and authorize it again.")
     cleanup_id = f"workflowcleanup_{uuid4().hex}"
@@ -4721,7 +4735,8 @@ def pair_local_folder_helper(spec: LocalFolderHelperPairSpec, request: Request):
         "id": device_id, "type": "local_folder_helper",
         "owner": {"user_id": str(user["id"])}, "device_name": name,
         "token_hash": hashlib.sha256(secret.encode("ascii")).hexdigest(),
-        "folders": [], "created_at": datetime.now(timezone.utc).isoformat(),
+        "folders": [], "sqlite_databases": [],
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "last_seen_at": None,
     }
     try:
@@ -4791,6 +4806,29 @@ def register_local_helper_folders(spec: LocalFolderHelperFoldersSpec, request: R
     return {"folders": folders}
 
 
+@app.put("/desktop/local-folder-helper/sqlite-databases")
+def register_local_helper_sqlite_databases(
+    spec: LocalFolderHelperSQLiteDatabasesSpec, request: Request,
+):
+    path, record, _ = _local_helper_auth(request)
+    if len(spec.databases) > 100:
+        raise HTTPException(status_code=413, detail="Too many local helper SQLite databases")
+    databases = []
+    seen = set()
+    for database in spec.databases:
+        database_id = database.get("id", "")
+        name = database.get("name", "").strip()
+        if (not re.fullmatch(r"[0-9a-f]{32}", database_id) or not name or len(name) > 200
+                or database_id in seen):
+            raise HTTPException(status_code=400, detail="Invalid local helper SQLite registration")
+        seen.add(database_id)
+        databases.append({"id": database_id, "name": name})
+    record["sqlite_databases"] = databases
+    record["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+    _write_record(path, record)
+    return {"databases": databases}
+
+
 @app.delete("/desktop/local-folder-helper/folders/{folder_id}")
 def remove_local_helper_folder(folder_id: str, request: Request):
     if not re.fullmatch(r"[0-9a-f]{32}", folder_id):
@@ -4829,6 +4867,45 @@ def remove_local_helper_folder(folder_id: str, request: Request):
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@app.delete("/desktop/local-folder-helper/sqlite-databases/{database_id}")
+def remove_local_helper_sqlite_database(database_id: str, request: Request):
+    if not re.fullmatch(r"[0-9a-f]{32}", database_id):
+        raise HTTPException(status_code=404, detail="Local helper SQLite database not found")
+    try:
+        with _automatic_tick_guard():
+            device_path, device, user = _local_helper_auth(request)
+            if not any(item.get("id") == database_id
+                       for item in device.get("sqlite_databases", [])):
+                raise HTTPException(status_code=404, detail="Local helper SQLite database not found")
+            device["sqlite_databases"] = [
+                item for item in device["sqlite_databases"] if item.get("id") != database_id
+            ]
+            device["last_seen_at"] = datetime.now(timezone.utc).isoformat()
+            _write_record(device_path, device)
+            paused_schedules = []
+            for schedule_path in _record_files(RECIPES_DIR, "workflowauto_*.json"):
+                schedule = _read_record(schedule_path)
+                helper = schedule.get("local_helper")
+                if (schedule.get("type") != "reusable_workflow_automatic_schedule"
+                        or not _record_is_owned(schedule, user)
+                        or not isinstance(helper, dict)
+                        or helper.get("device_id") != device["id"]
+                        or not any(source.get("database_id") == database_id
+                                   for source in helper.get("sources", []))):
+                    continue
+                schedule["state"] = "paused"
+                schedule["last_result"] = {
+                    "status": "local_helper_database_removed",
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "message": "A monitored SQLite database was removed. Review the schedule and queued inputs before resuming.",
+                }
+                _write_record(schedule_path, schedule)
+                paused_schedules.append(schedule["id"])
+            return {"removed": True, "paused_schedules": paused_schedules}
+    except AutomaticScheduleBusy as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
 @app.get("/desktop/local-folder-helper/schedules")
 def list_local_helper_schedules(request: Request):
     device_path, device, user = _local_helper_auth(request)
@@ -4842,6 +4919,7 @@ def list_local_helper_schedules(request: Request):
             schedules.append({
                 "id": record["id"], "state": record["state"],
                 "sources": helper.get("sources", []),
+                "large_csv_inputs": record.get("large_csv_inputs") is True,
                 "queued": len(record.get("helper_queue", [])),
             })
     return {"schedules": schedules}
@@ -4852,6 +4930,87 @@ async def upload_local_helper_file(request: Request, file: UploadFile = File(...
     _, _, user = _local_helper_auth(request)
     request.state.desktop_verified_user = user
     return await _process_upload(request, file)
+
+
+async def _store_large_csv_input(request: Request, filename: str, user: dict):
+    suffix = Path(filename).suffix.lower()
+    if (not filename or len(filename) > 255 or any(char in filename for char in "\x00/\\")
+            or suffix not in {".csv", ".tsv"}):
+        raise HTTPException(status_code=400, detail="Choose a CSV or TSV filename")
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Large browser inputs require the cloud account service")
+    stem = Path(filename).stem.strip() or "upload"
+    safe_stem = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in stem)
+    logical = UPLOAD_DIR / f"{safe_stem}_{uuid4().hex[:8]}{suffix}"
+    temporary = UPLOAD_DIR / f".{logical.name}.{uuid4().hex}.uploadtmp"
+    total = 0
+    stored = False
+    succeeded = False
+    try:
+        UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+        max_upload_bytes = workflow_large_inputs.max_upload_size([UPLOAD_DIR, OUTPUTS_DIR])
+        with temporary.open("xb") as target:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="The input exceeds the current server memory and storage budget. Try a smaller file or increase server capacity.",
+                    )
+                target.write(chunk)
+            if not total:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty")
+            target.flush()
+            os.fsync(target.fileno())
+        desktop_vault.seal_file(temporary, desktop_vault.encrypted_path(logical))
+        stored = True
+        _write_file_owner(logical, user)
+        succeeded = True
+        return {"path": str(logical), "name": filename, "size": total}
+    except strict_workflow.WorkflowValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except HTTPException:
+        raise
+    except (OSError, desktop_vault.DesktopVaultError) as error:
+        logger.exception("Could not store a large CSV/TSV input")
+        raise HTTPException(status_code=500, detail="Could not securely store the large input") from error
+    finally:
+        temporary.unlink(missing_ok=True)
+        if stored and not succeeded:
+            desktop_vault.delete(logical)
+            desktop_vault.delete(logical.with_name(f"{logical.name}.meta.json"))
+
+
+@app.post("/desktop/reusable-workflows/{workflow_id}/upload-large-input")
+async def upload_reusable_workflow_large_input(workflow_id: str, request: Request):
+    from urllib.parse import unquote
+
+    user = _reusable_workflow_user(request)
+    _reusable_workflow_record(workflow_id, user)
+    encoded_name = request.headers.get("X-FalconBroom-Filename", "")
+    if not encoded_name or len(encoded_name) > 2048:
+        raise HTTPException(status_code=400, detail="Invalid upload filename")
+    try:
+        filename = unquote(encoded_name, encoding="utf-8", errors="strict")
+    except UnicodeError as error:
+        raise HTTPException(status_code=400, detail="Invalid upload filename") from error
+    return await _store_large_csv_input(request, filename, user)
+
+
+@app.post("/desktop/local-folder-helper/upload-large-input")
+async def upload_local_helper_large_input(request: Request):
+    from urllib.parse import unquote
+
+    _, _, user = _local_helper_auth(request)
+    encoded_name = request.headers.get("X-FalconBroom-Filename", "")
+    if not encoded_name or len(encoded_name) > 2048:
+        raise HTTPException(status_code=400, detail="Invalid upload filename")
+    try:
+        filename = unquote(encoded_name, encoding="utf-8", errors="strict")
+    except UnicodeError as error:
+        raise HTTPException(status_code=400, detail="Invalid upload filename") from error
+    return await _store_large_csv_input(request, filename, user)
 
 
 @app.post("/desktop/local-folder-helper/schedules/{schedule_id}/snapshots")
@@ -4893,8 +5052,15 @@ def _enqueue_local_helper_snapshot(
     for source in sources:
         index = str(source["input_index"])
         source_path = _require_owned_file(spec.input_paths[index], user, (UPLOAD_DIR,))
-        if source_path.suffix.lower() not in {".csv", ".tsv", ".xlsx"} or not desktop_vault.exists(source_path):
+        suffix = source_path.suffix.lower()
+        if suffix not in {".csv", ".tsv", ".xlsx"} or not desktop_vault.exists(source_path):
             raise HTTPException(status_code=400, detail="A local folder snapshot is unavailable or unsupported")
+        large_csv = record.get("large_csv_inputs") is True
+        if large_csv and suffix not in {".csv", ".tsv"}:
+            raise HTTPException(status_code=400, detail="Large local-helper schedules accept CSV or TSV snapshots only")
+        limit = workflow_large_inputs.MAX_INPUT_BYTES if large_csv else 20 * 1024 * 1024
+        if desktop_vault.encrypted_path(source_path).stat().st_size > limit + 1024 * 1024:
+            raise HTTPException(status_code=413, detail="A local-helper snapshot exceeds the schedule input limit")
         snapshots[index] = str(source_path)
     ledger = record.setdefault("helper_ledger", {})
     if ledger.get(spec.key) == spec.fingerprint:
@@ -5020,8 +5186,7 @@ def _automatic_schedule_inputs(inputs, user, created, contents=None, schedule_id
             else:
                 raw = workflow_schedule_files.read_input(
                     item["path"], allow_large_csv=allow_large_csv,
-                    resource_check=(lambda size: workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], size))
-                    if allow_large_csv else None,
+                    resource_check=_check_large_schedule_resources if allow_large_csv else None,
                 )
             suffix = ".csv" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower()
             path = str(UPLOAD_DIR / f"workflowinput_{uuid4().hex}{suffix}")
@@ -5295,6 +5460,7 @@ def _read_automatic_schema_inputs(record, user, allow_large_csv):
     candidate = None
     connection_item = (record.get("connection_queue") or [None])[0]
     connected_raw = None
+    helper_item = (record.get("helper_queue") or [None])[0] if record.get("local_helper") else None
     if connection_item:
         _automatic_schedule_record(connection_item["upstream_schedule_id"], user)
         upstream_run = _read_record(HISTORY_DIR / f"{connection_item['upstream_run_id']}.json")
@@ -5305,6 +5471,13 @@ def _read_automatic_schema_inputs(record, user, allow_large_csv):
             raise HTTPException(status_code=409, detail="The connected upstream output changed; inspect the queue again")
         inputs = list(inputs)
         inputs[0] = {**inputs[0], "kind": "local", "path": "connected-output.csv", "sheet_name": None}
+    if helper_item:
+        inputs = list(inputs)
+        for index_value, snapshot_path in helper_item.get("snapshots", {}).items():
+            index = int(index_value)
+            if index < 0 or index >= len(inputs):
+                raise HTTPException(status_code=409, detail="The local-helper queue no longer matches this schedule")
+            inputs[index] = {**inputs[index], "kind": "vault", "path": snapshot_path, "sheet_name": None}
     if "folder_ledger" in record:
         key = (record.get("folder_inflight") or {}).get("key")
         if key is None:
@@ -5313,6 +5486,8 @@ def _read_automatic_schema_inputs(record, user, allow_large_csv):
                 lambda item: (workflow_sqlite.snapshot(item["path"], item.get("table_name"))
                               if item["kind"] == "sqlite"
                               else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
+                allow_large_csv=allow_large_csv,
+                resource_check=_check_large_schedule_resources if allow_large_csv else None,
                 after_key=record.get("folder_cursor"), preferred_key=record.get("folder_retry_key"),
             )
             if found is None:
@@ -5324,6 +5499,7 @@ def _read_automatic_schema_inputs(record, user, allow_large_csv):
                           if item["kind"] == "sqlite"
                           else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
             allow_large_csv=allow_large_csv,
+            resource_check=_check_large_schedule_resources if allow_large_csv else None,
         )
         inputs = [{**item, "path": candidate["names"][index]} if item["kind"] == "folder" else item
                   for index, item in enumerate(inputs)]
@@ -5337,12 +5513,20 @@ def _read_automatic_schema_inputs(record, user, allow_large_csv):
         elif item["kind"] == "sqlite":
             raw = workflow_sqlite.snapshot(item["path"], item.get("table_name"))
         elif item["kind"] in {"local", "folder"}:
-            raw = workflow_schedule_files.read_input(item["path"], allow_large_csv=allow_large_csv)
+            raw = workflow_schedule_files.read_input(
+                item["path"], allow_large_csv=allow_large_csv,
+                resource_check=_check_large_schedule_resources if allow_large_csv else None,
+            )
         else:
             raw = _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]
         contents.append(raw)
+        helper_sqlite_indexes = {
+            source["input_index"] for source in (record.get("local_helper") or {}).get("sources", [])
+            if source.get("kind") == "sqlite"
+        }
         formats.append("csv" if index == 0 and connection_item else
-                       "sqlite" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower().lstrip("."))
+                       "sqlite" if item["kind"] == "sqlite" or index in helper_sqlite_indexes
+                       else Path(item["path"]).suffix.lower().lstrip("."))
     return inputs, candidate, contents, formats, connection_item
 
 
@@ -5830,6 +6014,7 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         if any(item["kind"] == "folder" for item in inputs) and inputs[0]["kind"] != "folder":
             raise HTTPException(status_code=400, detail="Choose a main input folder when a join input uses a folder")
         validation_inputs = []
+        helper_source_kinds = set()
         for index, item in enumerate(inputs):
             if item["kind"] == "sqlite" and (not item.get("table_name") or item.get("sheet_name")):
                 raise HTTPException(status_code=400, detail="Choose a SQLite table without a worksheet name")
@@ -5854,14 +6039,43 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
                     raise HTTPException(status_code=400, detail="All monitored folders in one schedule must use the same helper")
                 helper_device_id = device["id"]
                 helper_sources.append({
-                    "input_index": index, "folder_id": folder["id"], "name": folder["name"],
+                    "input_index": index, "kind": "folder",
+                    "folder_id": folder["id"], "name": folder["name"],
                 })
+                helper_source_kinds.add("folder")
                 inputs[index] = {**item, "kind": "vault", "path": item["sample_path"]}
+                validation_inputs.append(inputs[index])
+            elif item["kind"] == "helper_sqlite":
+                if (not item.get("sample_path") or not item.get("helper_device_id")
+                        or not item.get("helper_database_id") or not item.get("table_name")
+                        or item.get("sheet_name")):
+                    raise HTTPException(status_code=400, detail="Choose a paired SQLite database, table, and uploaded sample snapshot")
+                device_path, device = _local_helper_record(item["helper_device_id"])
+                if not _record_is_owned(device, user):
+                    raise HTTPException(status_code=404, detail="Local helper not found")
+                database = next((entry for entry in device.get("sqlite_databases", [])
+                                 if entry.get("id") == item["helper_database_id"]), None)
+                if not database:
+                    raise HTTPException(status_code=400, detail="Choose a SQLite database registered by the paired helper")
+                if helper_device_id is not None and helper_device_id != device["id"]:
+                    raise HTTPException(status_code=400, detail="All local inputs in one schedule must use the same helper")
+                helper_device_id = device["id"]
+                helper_sources.append({
+                    "input_index": index, "kind": "sqlite",
+                    "database_id": database["id"], "database_name": database["name"],
+                    "table_name": item["table_name"],
+                })
+                helper_source_kinds.add("sqlite")
+                inputs[index] = {
+                    **item, "kind": "vault", "path": item["sample_path"], "sheet_name": None,
+                }
                 validation_inputs.append(inputs[index])
             else:
                 validation_inputs.append(item)
         if helper_sources and len(helper_sources) != len(inputs):
-            raise HTTPException(status_code=400, detail="All inputs in a local-folder schedule must use folders from its paired helper")
+            raise HTTPException(status_code=400, detail="All monitored inputs in one schedule must use the paired helper")
+        if len(helper_source_kinds) > 1:
+            raise HTTPException(status_code=400, detail="Use either monitored folders or SQLite tables in a helper schedule, not both")
         if spec.output_folder:
             folder_identity = workflow_schedule_files.folder_identity(spec.output_folder)
             if not spec.output_folder_identity or folder_identity != spec.output_folder_identity:
@@ -5898,7 +6112,7 @@ def create_automatic_workflow_schedule(spec: ReusableWorkflowAutomaticScheduleSp
         "connection_outputs": ([item["name"] for item in workflow.get("branch_graph", {}).get("outputs", [])]
                                if workflow.get("branch_graph") else []),
         "input_formats": [
-            "sqlite" if item["kind"] == "sqlite" else
+            "sqlite" if item["kind"] == "sqlite" or item.get("helper_database_id") else
             Path(item["sample_path"] if item["kind"] == "folder" else item["path"]).suffix.lower().lstrip(".")
             for item in inputs
         ],
@@ -6454,8 +6668,7 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
                                   if item["kind"] == "sqlite"
                                   else _reusable_workflow_input(item["path"], user, item.get("sheet_name"))[0]),
                     allow_large_csv=large_csv,
-                    resource_check=(lambda size: workflow_large_inputs.check_resources([UPLOAD_DIR, OUTPUTS_DIR], size))
-                    if large_csv else None,
+                    resource_check=_check_large_schedule_resources if large_csv else None,
                     after_key=record.get("folder_cursor"),
                     preferred_key=record.get("folder_retry_key"),
                 )
@@ -6481,9 +6694,14 @@ def _run_due_automatic_workflow(request: Request, spec: Optional[AutomaticSchedu
             inputs, user, created, candidate["contents"] if candidate else None, record["id"],
             allow_large_csv=large_csv,
         )
+        helper_sqlite_indexes = {
+            source["input_index"] for source in (record.get("local_helper") or {}).get("sources", [])
+            if source.get("kind") == "sqlite"
+        }
         formats = [
-            "sqlite" if item["kind"] == "sqlite" else Path(item["path"]).suffix.lower().lstrip(".")
-            for item in inputs
+            "sqlite" if item["kind"] == "sqlite" or index in helper_sqlite_indexes
+            else Path(item["path"]).suffix.lower().lstrip(".")
+            for index, item in enumerate(inputs)
         ]
         if columns != record.get("input_columns") or formats != record.get("input_formats"):
             record["state"] = "paused"
