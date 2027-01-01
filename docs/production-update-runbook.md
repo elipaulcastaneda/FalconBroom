@@ -1,12 +1,17 @@
 # FalconBroom Production Update Runbook
 
-**Last updated:** 2026-12-30  
-**PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf) (not refreshed for the worker changes; use this Markdown source)
+**Last updated:** 2026-12-31
+**PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf)
 
 This runbook describes how to release changes to FalconBroom's browser app and
 API. A Git push does not update every part of production: Vercel may deploy the
 browser build automatically when its Git integration is configured, while the
 API on the DigitalOcean Droplet is built and replaced separately.
+If the optional Windows local-folder helper itself changes, publish and
+distribute its separate release artifact as described in
+[`local-folder-helper.md`](./local-folder-helper.md); updating the browser, API
+or worker does not update helper executables already installed on users'
+computers.
 
 ## Current deployment baseline
 
@@ -54,6 +59,11 @@ never use Docker volume/image cleanup as part of a release.
   separate manual GitHub Actions workflow described below.
 - **Droplet volume and encryption key:** not replaced by a code deployment.
   Keep the volume mounted and preserve the exact `DATA_ENC_KEY`.
+- **Optional Windows local-folder helper:** a separate executable distributed
+  through the GitHub Release workflow. It is not updated by Vercel or Docker
+  deployment. Rebuild/release and reinstall it on each computer only when
+  helper code changes; ordinary browser/API changes do not automatically
+  require a helper update.
 
 For changes requiring both frontend and backend, keep API changes backward
 compatible where possible. Deploy the API first when it remains compatible
@@ -271,14 +281,18 @@ volume and cloud-vault marker:
 docker ps --filter name=falconbroom-api
 docker logs --tail 150 falconbroom-api
 docker inspect falconbroom-api --format '{{range .Mounts}}{{println .Source "->" .Destination "rw=" .RW}}{{end}}'
-docker exec falconbroom-api sh -lc \
-  'test -f /app/data/.vault/cloud-vault-v1 && echo cloud-vault-marker=present || echo cloud-vault-marker=absent'
-docker exec falconbroom-api sh -lc \
-  'test -f /app/data/.vault/cloud-data-migration-v1 && echo cloud-data-migration=complete || echo cloud-data-migration=incomplete'
-curl -fsS http://127.0.0.1:8080/ready
+docker exec falconbroom-api sh -lc 'test -f /app/data/.vault/cloud-vault-v1 && echo cloud-vault-marker=present || echo cloud-vault-marker=absent'
+docker exec falconbroom-api sh -lc 'test -f /app/data/.vault/cloud-data-migration-v1 && echo cloud-data-migration=complete || echo cloud-data-migration=incomplete'
+curl -fsS https://<your-api-host>/ready
 ```
 
-Check the public HTTPS health endpoint:
+The production API requires HTTPS, so a direct request to
+`http://127.0.0.1:8080/ready` returns HTTP 400 (`HTTPS required`) even when
+startup completed successfully. Check readiness through the public HTTPS API
+hostname; expect `{"ready":true}`. Keep each marker command on one shell line
+so its `echo` text is not split into a second command.
+
+Check the public HTTPS health endpoint as well:
 
 ```bash
 curl -i https://<your-api-host>/health
@@ -296,13 +310,17 @@ Do not change `DATA_ENC_KEY`, delete the marker, or repeatedly restart.
 The persistent worker runs the same image and volume, has no published port,
 and needs the vault key but not the API's Supabase/JWT credentials. For the
 current production setup, create a root-only worker environment file containing
-only the existing `DATA_ENC_KEY` without printing it:
+only the existing, nonempty `DATA_ENC_KEY` without printing it:
 
 ```bash
-sudo sh -c "umask 077; grep '^DATA_ENC_KEY=' /root/falconbroom-api.env > /root/falconbroom-worker.env"
+sudo sh -c 'set -e; umask 077; grep "^DATA_ENC_KEY=." /root/falconbroom-api.env > /root/falconbroom-worker.env'
 sudo chmod 600 /root/falconbroom-worker.env
 sudo grep -q '^DATA_ENC_KEY=.' /root/falconbroom-worker.env && echo 'worker vault key is present'
 ```
+
+Keep the copy command on one line. If it reports an error, do not start the
+worker; the final check only proves that the file contains a nonempty value,
+not that a failed copy used the current API key.
 
 Start the worker only after `/ready` reports `{"ready":true}` and the cloud
 migration marker is present. Use the same image tag as the API:
@@ -335,6 +353,19 @@ specific contention response as a benign skipped poll. Do not run old and new
 worker images concurrently. Monitor memory on this 1 GB Droplet; the worker
 uses a conservative 15-second poll by default, but actual schedule execution
 can be resource-intensive.
+
+## Optional local-folder helper release
+
+The helper is a Windows executable, not a container. When helper source code
+changes, run the repository's **Release** GitHub Actions workflow. A tagged
+`v*` release publishes the Windows installer and helper assets as a prerelease;
+a manual workflow run provides an Actions artifact. Download the helper
+executable, installer script and checksum from the same run/release, verify the
+SHA-256 checksum, then follow
+[`local-folder-helper.md`](./local-folder-helper.md) to install or update it
+on each Windows computer. Rerunning the installer replaces the executable
+while preserving its separate settings and pairing. No server environment
+variable or Supabase schema change is needed for these browser/helper features.
 
 ## Rollback and cleanup
 
