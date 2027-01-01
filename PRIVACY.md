@@ -5,7 +5,7 @@ Purpose
   handled for partner testing.
 - Provide a retention policy and safe deletion steps.
 - Offer minimal partner-facing instructions and disclaimers.
-- This is a test-data policy, not the customer privacy notice. The desktop app's
+- This is a test-data policy, not the customer privacy notice. FalconBroom's
   draft notice is in `docs/customer-privacy-notice-draft.md`.
 
 Consent & PII
@@ -13,11 +13,26 @@ Consent & PII
 - Browser uploads, workflow records, helper snapshots and outputs are sent to
   the configured account API and may remain on its persistent server volume.
   At-rest encryption does not mean end-to-end encryption; the service decrypts
-  data for authorized processing. Large CSV/TSV inputs and CSV snapshots of
-  selected local SQLite tables are also uploaded for cloud processing. Use
-  synthetic data for tests and review the
+  data for authorized processing. Browser file and folder uploads, monitored
+  exact-file/folder snapshots, selected local SQLite table snapshots, queued
+  helper deliveries and completed outputs may be processed or stored there.
+  Large CSV/TSV inputs are streamed to the service and processed subject to
+  current server resources and workflow safeguards. Helper paths stay in its
+  local settings file; the service receives registered display names and
+  identifiers, not the Windows paths. Use synthetic data for tests and review
+  the
   [customer privacy notice draft](docs/customer-privacy-notice-draft.md) and
   [browser deployment guide](docs/browser-mvp-deployment.md).
+- Encrypted scheduled browser ZIP delivery can store the schedule passphrase
+  encrypted at rest in the account workspace so the cloud worker can run
+  unattended. The service can access it while processing. Account backups
+  include account-owned schedule records, including a remembered delivery
+  passphrase, inside the backup archive protected by the separate backup
+  passphrase. Backup files and passphrases are local copies; keep them
+  separately and use synthetic accounts for restore tests.
+- Browser notifications are configured per schedule and use Chrome's
+  Notifications API only while the signed-in page is open. They do not use
+  Web Push. Desktop Windows notifications are a separate local feature.
 - On the updated Windows desktop app, managed uploads and their metadata,
   recipes, history, snapshots and supported outputs are encrypted using a key
   protected by the current Windows user profile. New inspections are protected;
@@ -36,7 +51,10 @@ Consent & PII
 - Automatic schedules may retain encrypted snapshots and output records in that
   workspace. Retention cleanup is reviewed and confirmed item by item, not
   automatic; originals, delivered files, backups and remnants remain. See the
-  draft notice for folder, SQLite, notification and large-worker details.
+  [browser user guide](docs/browser-user-guide.md),
+  [local-folder helper guide](docs/local-folder-helper.md) and draft notice
+  for folder, SQLite, scheduled delivery, notification and large-worker
+  details.
 - Before sharing the repository or a snapshot with partners, ensure consent records and PII are either:
   - replaced by synthetic records (preferred), or
   - removed entirely from the distribution.

@@ -1,5 +1,10 @@
 # Testing Workflows in the Windows desktop app
 
+This walkthrough is for the Windows desktop app. For browser-specific tests
+covering uploads, browser saves and notifications, account backups, helper
+inputs and scheduled local-folder delivery, use the
+[browser and local-helper testing guide](browser-testing.md).
+
 This guide describes the current source revision and a desktop installer built
 from it. An older published installer may have different buttons or features.
 Sign in to the desktop app and use **synthetic, non-sensitive data**. Keep

@@ -216,6 +216,23 @@ def _delete_on_close(kernel, file_handle):
 
 
 def publish(folder, filename, data, expected_identity, temporary_name):
+    return _publish_chunks(
+        folder, filename, (data,), expected_identity, temporary_name,
+    )
+
+
+def publish_file(folder, filename, source_path, expected_identity, temporary_name):
+    source_path = Path(source_path)
+    if source_path.is_symlink() or not source_path.is_file():
+        raise DeliveryError("The downloaded output is unavailable or redirected.")
+    with source_path.open("rb") as source:
+        return _publish_chunks(
+            folder, filename, iter(lambda: source.read(1024 * 1024), b""),
+            expected_identity, temporary_name,
+        )
+
+
+def _publish_chunks(folder, filename, chunks, expected_identity, temporary_name):
     import msvcrt
 
     if expected_identity is None:
@@ -243,7 +260,8 @@ def publish(folder, filename, data, expected_identity, temporary_name):
             try:
                 if _identity(kernel, directory) != expected_identity:
                     raise DeliveryError("The destination folder has changed. Choose and authorize it again.")
-                file.write(data)
+                for chunk in chunks:
+                    file.write(chunk)
                 file.flush()
                 os.fsync(file.fileno())
                 _rename(nt, file_handle, directory, filename)

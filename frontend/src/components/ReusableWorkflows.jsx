@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { BACKEND } from '../config'
 import { uploadRequest } from '../uploadRequest.mjs'
-import { saveResponseAsFile } from '../browserFileAccess.mjs'
+import { saveResponseAsFile, saveResponseToDirectory } from '../browserFileAccess.mjs'
 import WorkflowTestCases from './WorkflowTestCases'
 import AutomaticWorkflowSchedules from './AutomaticWorkflowSchedules'
 import BranchGraphEditor from './BranchGraphEditor'
@@ -282,7 +282,7 @@ function buildTransformStep(t) {
   throw new Error('Choose a transformation.')
 }
 
-export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases, webMode = false, browserMode = false, helperAccountId = '', browserNotificationsEnabled = false, browserNotificationError = '', onBrowserNotificationsChange }) {
+export default function ReusableWorkflows({ request, DownloadLink, EncryptedExportOptions, downloadEncrypted, onSaveVersion, onSchedulesChanged, scheduleRevision, setSchedulePassphrase, schedulePassphrases, webMode = false, browserMode = false, helperAccountId = '', browserNotificationError = '', onBrowserNotificationsChange }) {
   const [workflows, setWorkflows] = useState([])
   const [history, setHistory] = useState([])
   const [schedules, setSchedules] = useState([])
@@ -1061,6 +1061,21 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       await saveResponseAsFile(request, url, filename)
     } catch (err) {
       if (err?.name !== 'AbortError') setError(err.message || String(err))
+    }
+  }
+
+  async function saveOutputToFolder(url, filename) {
+    setBusy(true)
+    setError('')
+    setDeliveryStatus('')
+    try {
+      if (!window.confirm('Save a plaintext copy outside the encrypted account vault? The chosen folder may be synced or backed up by other software.')) return
+      const savedName = await saveResponseToDirectory(request, url, filename)
+      setDeliveryStatus(`Saved an unencrypted copy to the chosen folder as ${savedName}.`)
+    } catch (err) {
+      if (err?.name !== 'AbortError') setError(err.message || String(err))
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -2020,6 +2035,10 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
             label={run.output_path.toLowerCase().endsWith('.xlsx') ? 'Download XLSX' : 'Download CSV'}
             onError={err => setError(err.message)} />
           {webMode && <button onClick={() => saveOutputAs(`${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`, run.output_path.split(/[\\/]/).pop() || 'falconbroom-output.csv')}>Save as…</button>}
+          {webMode && <button disabled={busy} onClick={() => saveOutputToFolder(
+            `${BACKEND}/download?path=${encodeURIComponent(run.output_path)}`,
+            `${run.id}-${(run.output_path.split(/[\\/]/).pop() || 'falconbroom-output.csv').replace(/[\\/]/g, '_')}`,
+          )}>Save to folder…</button>}
         </>)}
         {run.status === 'completed' && run.output_manifest?.map(output => <div key={output.name}>
           <span>{output.name}: {output.rows} rows; columns: {output.columns.join(', ')}</span>
@@ -2029,6 +2048,10 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
               <DownloadLink request={request} url={`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`}
                 label={`Download ${output.name} CSV`} onError={err => setError(err.message)} />
               {webMode && <button onClick={() => saveOutputAs(`${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`, `${output.name}.csv`)}>Save as…</button>}
+              {webMode && <button disabled={busy} onClick={() => saveOutputToFolder(
+                `${BACKEND}/desktop/reusable-workflows/history/${encodeURIComponent(run.id)}/outputs/${encodeURIComponent(output.name)}`,
+                `${run.id}-${output.name}.csv`,
+              )}>Save to folder…</button>}
             </>}
         </div>)}
         </div>
@@ -2087,7 +2110,7 @@ export default function ReusableWorkflows({ request, DownloadLink, EncryptedExpo
       revision={scheduleRevision} onSchedulesChanged={onSchedulesChanged} onRetentionChanged={refresh} history={history}
       setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases} webMode={webMode}
       browserMode={browserMode} helperAccountId={helperAccountId}
-      browserNotificationsEnabled={browserNotificationsEnabled} browserNotificationError={browserNotificationError}
+      browserNotificationError={browserNotificationError}
       onBrowserNotificationsChange={onBrowserNotificationsChange} />
   </div>
 }

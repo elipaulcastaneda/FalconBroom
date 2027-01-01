@@ -2,6 +2,15 @@ RELEASE CHECKLIST — FalconBroom (Limited partner testing)
 
 Purpose: short list of steps to prepare a repo snapshot for sharing with design partners / first clients.
 
+For browser/cloud releases, this checklist supplements the
+[production update runbook](docs/production-update-runbook.md), not a substitute
+for it. Before inviting browser testers, also follow the
+[browser deployment guide](docs/browser-mvp-deployment.md) and run the
+[browser test plan](docs/browser-testing.md). In particular, verify compatible
+browser, API and worker versions; test local-helper changes with a matching
+Windows helper release; use a non-production account and synthetic data; and
+review the draft privacy notice and security notes.
+
 1) Verify secrets & env
 - Ensure `.env` is NOT committed. Use `.env.sample` as a template.
 - To create a local env, copy:

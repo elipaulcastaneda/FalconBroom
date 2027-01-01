@@ -12,8 +12,6 @@ import { readAnalyticsConsent, saveAnalyticsConsent, shouldLoadAnalytics } from 
 import { fetchEncryptedZip } from './encryptedDownload.mjs'
 import { uploadRequest } from './uploadRequest.mjs'
 import {
-  browserWorkflowNotificationsEnabled,
-  disableBrowserWorkflowNotifications,
   enableBrowserWorkflowNotifications,
   notifyWorkflowAttention,
   workflowAttentionEvent,
@@ -27,6 +25,7 @@ import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinat
 import { browserWorkflowStorageKey } from './workflowStorageKeys.mjs'
 import { authRedirectUrl } from './authRedirect.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
+import AccountVaultBackup from './components/AccountVaultBackup'
 
 function BetaDataNotice() {
   return <p>Beta: use synthetic or non-sensitive data. Do not upload sensitive data or data belonging to other people or organizations until FalconBroom's safeguards have been assessed.</p>
@@ -508,7 +507,6 @@ export default function App({ accountId }) {
   const [automaticScheduleError, setAutomaticScheduleError] = useState('')
   const [automaticScheduleNotice, setAutomaticScheduleNotice] = useState('')
   const [workflowNotificationError, setWorkflowNotificationError] = useState('')
-  const [browserNotificationsEnabled, setBrowserNotificationsEnabled] = useState(false)
   workflowAccount.current = typeof accountUser?.id === 'string' ? accountUser.id.toLowerCase() : null
   const schedulePassphrases = useRef({ owner: null, values: {} })
   if (schedulePassphrases.current.owner !== workflowAccount.current) {
@@ -522,29 +520,10 @@ export default function App({ accountId }) {
   }
   async function changeBrowserNotifications(enabled) {
     if (!workflowOwner || workflowOwner !== workflowAccount.current) {
-      throw new Error('Sign in before changing browser notification settings.')
+      throw new Error('Sign in before changing workflow notification settings.')
     }
-    if (enabled) {
-      await enableBrowserWorkflowNotifications(workflowOwner)
-      setBrowserNotificationsEnabled(true)
-    } else {
-      disableBrowserWorkflowNotifications(workflowOwner)
-      setBrowserNotificationsEnabled(false)
-    }
+    if (enabled) await enableBrowserWorkflowNotifications()
   }
-  useEffect(() => {
-    if (isDesktop || !workflowOwner || workflowOwner !== workflowAccount.current) {
-      setBrowserNotificationsEnabled(false)
-      return
-    }
-    try {
-      setBrowserNotificationsEnabled(browserWorkflowNotificationsEnabled(workflowOwner))
-      setWorkflowNotificationError('')
-    } catch (error) {
-      setBrowserNotificationsEnabled(false)
-      setWorkflowNotificationError(`Could not read browser notification preference: ${String(error.message || error)}`)
-    }
-  }, [workflowOwner])
   const [testDeletions, setTestDeletions] = useState([])
   const [browserRecoveryError, setBrowserRecoveryError] = useState('')
   const [browserDeletionPending, setBrowserDeletionPending] = useState(() => {
@@ -641,7 +620,7 @@ export default function App({ accountId }) {
   }, [authFetch, workflowOwner])
 
   useEffect(() => {
-    if (isDesktop || !accountWorkflowEnabled || !browserNotificationsEnabled
+    if (isDesktop || !accountWorkflowEnabled
         || !workflowOwner || workflowOwner !== workflowAccount.current) return
     let active = true
     let initialized = false
@@ -676,7 +655,7 @@ export default function App({ accountId }) {
     checkWorkflowNotifications()
     const timer = setInterval(checkWorkflowNotifications, 60000)
     return () => { active = false; clearInterval(timer) }
-  }, [authFetch, browserNotificationsEnabled, workflowOwner])
+  }, [authFetch, workflowOwner])
 
   useEffect(() => {
     if (window.__FALCONBROOM_INTERRUPTED_WORKFLOW_SAVE) {
@@ -4218,7 +4197,7 @@ export default function App({ accountId }) {
 
   function renderTab() {
     if (activeTab === "reusable_workflows" && accountWorkflowEnabled) {
-      return <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} webMode={!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)} browserMode={!isDesktop} helperAccountId={accountUser?.id} browserNotificationsEnabled={browserNotificationsEnabled} browserNotificationError={workflowNotificationError} onBrowserNotificationsChange={changeBrowserNotifications} />
+      return       <ReusableWorkflows key={accountUser?.id} request={authFetch} DownloadLink={DownloadLink} EncryptedExportOptions={EncryptedExportOptions} downloadEncrypted={downloadEncrypted} onSaveVersion={saveReusableWorkflow} scheduleRevision={scheduleRevision} onSchedulesChanged={() => setScheduleRevision(value => value + 1)} setSchedulePassphrase={setSchedulePassphrase} schedulePassphrases={schedulePassphrases.current.values} webMode={!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)} browserMode={!isDesktop} helperAccountId={accountUser?.id} browserNotificationError={workflowNotificationError} onBrowserNotificationsChange={changeBrowserNotifications} />
     }
     if (activeTab === "source") {
       return (
@@ -5053,6 +5032,7 @@ export default function App({ accountId }) {
           </Card>
           <Card eyebrow="Account" title="Settings" subtitle="Manage your account and privacy preferences">
             <div style={{display:'grid',gridTemplateColumns:'1fr',gap:12}}>
+              {!isDeletionTestEnabled && accountUser && (!isDesktop || Boolean(window.__FALCONBROOM_REMOTE_ACTIVE)) && <AccountVaultBackup request={authFetch} />}
               {isDesktop && !window.__FALCONBROOM_REMOTE_ACTIVE && <div>
                 <h4>Desktop vault recovery</h4>
                 <p>Save an encrypted recovery key outside FalconBroom app data. Use a long, randomly generated passphrase and keep it separately. The key file is not a backup of your data; back up the encrypted files too. Inspection records may also depend on this Windows profile.</p>

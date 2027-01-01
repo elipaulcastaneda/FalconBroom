@@ -8,6 +8,8 @@ These instructions concern development from source, not installation of the rele
 - Core engine: `fbroom/engine.py`
 - Recipe models: `fbroom/recipe_schema.py`
 - CLI: `fbroom/cli.py`
+- Browser frontend: `frontend/` (Vite/React)
+- Cloud schedule worker: `fbroom/workflow_worker.py`
 - Design notes: `design.md`
 - Dependencies: `requirements.txt`
 
@@ -61,6 +63,31 @@ npm run dev
 3. Vite serves the development UI at `http://127.0.0.1:1421`. A browser-only
 run does not exercise the desktop security, vault and account-isolation paths;
 use the Tauri app for desktop testing. See the [desktop user guide](desktop-user-guide.md).
+
+## Browser build and focused tests
+
+The Vite development page is not, by itself, a production browser deployment:
+the deployed browser UI uses the authenticated cloud API, and automatic
+schedules need the separately deployed persistent worker. Use a dedicated
+test account and synthetic files. The
+[browser testing guide](browser-testing.md) covers manual workflows, the
+optional Windows helper, account backup/restore and scheduled delivery.
+
+From `frontend`, build the browser bundle and run the focused browser tests:
+
+```powershell
+npm run build:web
+node --test tests/browserFileAccess.test.mjs tests/browserNotifications.test.mjs
+```
+
+From the repository root, run the relevant API, helper and workflow tests:
+
+```powershell
+python -m pytest tests/test_account_backup.py tests/test_local_folder_helper.py tests/test_local_folder_helper_service.py tests/test_reusable_workflows.py -q
+```
+
+These checks do not validate a hosted Supabase project, Vercel routing,
+DigitalOcean storage, the production worker or a released Windows helper.
 
 ## Tauri development and prerequisites
 

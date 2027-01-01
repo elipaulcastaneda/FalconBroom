@@ -39,16 +39,24 @@ authorized server processing decrypts data, and plaintext can exist temporarily
 in server memory or temporary processing storage. An uploaded file is a copy;
 FalconBroom does not edit or delete the original file on your computer.
 
-The browser can upload supported CSV, TSV and XLSX files selected individually
-or from a folder. Files are uploaded individually; the original folder structure
-is not retained. Browser schedules normally use the uploaded vault copies and
-do not monitor or refresh from the original files. If you separately install
-and pair the optional Windows local-folder helper, it can upload new snapshots
-of supported files in selected folders for scheduled processing. Large CSV/TSV
-mode uploads and processes files subject to server-resource-based byte
-capacity, plus row, column, cell, workflow and execution-time limits. The helper
-can also read a selected SQLite table locally and upload a CSV snapshot; it
-does not upload the SQLite database itself. See the specific disclosure below.
+The browser can upload supported CSV, TSV, flat JSON, Parquet and XLSX files
+selected individually or from a folder. Files are uploaded individually; the
+original folder structure is not retained. Browser schedules normally use the
+uploaded vault copies and do not monitor or refresh from the original files.
+If you separately install and pair the optional Windows local-folder helper,
+it can upload changed snapshots from selected folders or multiple explicitly
+registered local files for scheduled processing. For SQLite, it reads selected
+tables locally and uploads CSV snapshots; it does not upload the database
+itself. The helper can also download completed scheduled outputs to a
+registered local folder; it must be running on the signed-in Windows computer
+for monitoring and delivery.
+
+Large CSV/TSV mode uploads and processes files subject to server-resource-based
+byte capacity, plus row, column, cell, workflow and execution-time limits.
+Scheduled encrypted ZIP delivery can store its passphrase encrypted at rest in
+the account workspace so the worker can run while the browser is closed; the
+service can access that passphrase during processing. See the specific
+disclosure below.
 
 ### What information does FalconBroom collect?
 
@@ -62,11 +70,12 @@ process:
 - For the browser app, files selected for upload, account-owned workflow data
   and outputs stored by the cloud API, and downloads you request. If you install
   the optional local-folder helper, its paired device ID and name, registered
-  folder IDs and display names, registered SQLite database names and selected
-  table names, schedule queue metadata, and folder/SQLite snapshots it uploads
-  are also processed. The helper keeps selected folder and database paths,
-  database identity information, and scan state in a local settings file on
-  that Windows user profile.
+  monitored-folder and delivery-folder IDs and display names, registered file
+  IDs and names, registered SQLite database names and selected table names,
+  schedule queue and delivery metadata, and folder/file/SQLite snapshots it
+  uploads are also processed. The helper keeps selected folder, file,
+  delivery-folder and database paths, database identity information, and scan
+  state in a local settings file on that Windows user profile.
 - Your cleaning instructions, recipes, workflow settings, processing history,
   generated outputs, and, if you use connected workflows, queue and lineage
   records linking schedules, runs and selected outputs.
@@ -80,6 +89,23 @@ process:
   inferred from a request.
 - Information you choose to provide when contacting support or making a
   privacy request.
+
+The browser app can export an account backup encrypted with a passphrase you
+choose. The archive contains only recognized account-owned records and files;
+it excludes sign-in credentials, local-helper pairing credentials, and the
+server's `DATA_ENC_KEY`. Restore is restricted to the same signed-in account,
+adds missing files, and leaves existing files unchanged. The service
+temporarily decrypts a restore archive for validation before encrypting its
+contents into the cloud vault. The downloaded backup is a separate local copy
+that FalconBroom cannot delete. Account-owned schedule records are included;
+if you chose to remember a scheduled-delivery ZIP passphrase, it is included
+inside the backup archive and protected by the backup passphrase.
+
+For unattended scheduled encrypted ZIP delivery, you may choose to store the
+schedule's ZIP passphrase encrypted in the account workspace. The cloud service
+must be able to access that passphrase to create an archive while your browser
+is closed. If you do not opt in, use a delivery mode that does not require a
+stored passphrase.
 
 ### Does FalconBroom use my data to train AI models?
 
@@ -224,6 +250,10 @@ Optional relationship warnings count unmatched rows in saved joins. Windows
 notifications can be enabled separately for each schedule and use a generic
 message without workflow names, paths or row values. Windows may retain these
 notifications after sign-out and its settings may prevent them from appearing.
+In the browser app, Chrome can display generic schedule notifications in the
+Windows notification center while the signed-in FalconBroom page remains open.
+They use the browser Notifications API, not Web Push, and do not arrive while
+Chrome is closed; Windows or Chrome may retain notifications already shown.
 If you explicitly choose local delivery, either an unencrypted output copy or
 an AES-256 encrypted ZIP is written to that folder, which may be synced or
 accessible to other software. ZIP filenames and entry names remain visible.
@@ -252,6 +282,12 @@ guaranteed. Run history offers individually confirmed removal of recorded
 delivery temporary files and incomplete encrypted run bundles after verifying
 their identities. Older unrecorded delivery files are not discoverable by this
 feature, and deletion does not guarantee secure erasure.
+For browser schedules, the optional Windows helper downloads queued outputs to
+a registered local folder when it is running. Encrypted scheduled browser
+delivery requires opting in to save its passphrase encrypted in the account
+workspace, where the service can access it during processing. This differs
+from desktop schedule passphrase storage, which is protected in the local
+Windows profile.
 You can pause, resume or remove schedules, or skip a due occurrence while
 paused; removing one does not remove existing
 input snapshots, outputs or history.
@@ -393,13 +429,13 @@ account-related information, support requests, or provider-held data.
 The desktop app stores preferences and session-related information locally. It
 uses the operating-system credential store where available, with an in-memory
 fallback if secure storage is unavailable. The browser app stores
-session-related information and preferences in browser-managed storage; its
-notification opt-in preference is stored locally for the signed-in account.
-Browser notification permission is also controlled by Chrome and can be
-changed in the browser's site settings. Optional Google Analytics loads in the
-browser app only if it is configured and you allow it. Desktop analytics does
-not load in the current desktop app. Older versions may have stored credentials
-or analytics data in webview storage or backups.
+session-related information and preferences in browser-managed storage;
+per-schedule notification opt-in is stored with the account's cloud schedule.
+Browser notification permission is controlled by Chrome and can be changed in
+the browser's site settings. Optional Google Analytics loads in the browser app
+only if it is configured and you allow it. Desktop analytics does not load in
+the current desktop app. Older versions may have stored credentials or
+analytics data in webview storage or backups.
 
 ## Security
 
@@ -485,7 +521,18 @@ names and sizes remain visible, and extracted files are not protected by the
 archive. A compatible extraction tool such as 7-Zip may be needed. Ordinary
 downloads are not encrypted by FalconBroom. In the browser, **Save as** uses
 Chrome's user-selected file destination and saves an ordinary, decrypted copy
-there; the copy is outside the account vault and is not removed by FalconBroom.
+there; **Save to folder** streams a selected output into a folder the user
+chooses. Both copies are outside the account vault and are not removed by
+FalconBroom. Folder saving checks for a same-name file before creating it, but
+the browser cannot make this check-and-create operation atomic against another
+process changing the folder. An interrupted save can leave an incomplete copy
+in the chosen folder.
+The browser's Settings also export and restore passphrase-encrypted logical
+account backups. A lost backup passphrase cannot be recovered. These backups
+do not recover the server encryption key, and cannot restore cloud data if the
+service has lost `DATA_ENC_KEY`; keep independent encrypted-volume backups.
+After restore, a local helper must be paired again. Backup files saved on a
+device or synced folder are outside FalconBroom's control.
 Abandoned lock-protected workspaces are removed on startup, but active
 workspaces, older untracked temporary files and other remnants may remain.
 In this source revision, Settings can export a passphrase-encrypted recovery
@@ -540,31 +587,33 @@ download or Chrome **Save as** copy is a plaintext file outside FalconBroom's
 vault; encrypted ZIP downloads protect the archive with the passphrase you
 provide, but not its visible filenames, sizes, or files after extraction.
 
-Browser notifications are optional. If you enable them, the browser stores an
-account-scoped preference and Chrome asks for notification permission. The
-message is generic and does not include workflow names, paths or row values.
-These notifications are checked while the signed-in FalconBroom page is open;
-they do not use Web Push and are not delivered while Chrome is closed. Chrome
-and the operating system control whether notifications appear or remain in
-their notification history.
+Browser notifications are optional and configured per schedule. If enabled,
+Chrome asks for notification permission. Messages are generic and do not
+include workflow names, paths or row values. These notifications are checked
+while the signed-in FalconBroom page is open; they do not use Web Push and are
+not delivered while Chrome is closed. Chrome and the operating system control
+whether notifications appear or remain in their notification history.
 
 The optional Windows local-folder helper is a separate program, not required
 for ordinary browser uploads or schedules. After you install and explicitly
 pair it, the helper runs as your signed-in Windows user, scans only the
 supported files directly inside folders you choose, and uploads changed file
-snapshots to your account vault. It does not scan subfolders. For SQLite, it
+snapshots to your account vault. It does not scan subfolders. It can also
+monitor explicitly selected local files without scanning their containing
+folders. For SQLite, it
 opens a registered database read-only, reads selected tables, and uploads CSV
 snapshots; the database itself stays on the computer. A database or WAL can be
 up to 100 MiB, and each table snapshot is limited to 20 MiB, 100,000 rows and
-1,000,000 cells. large CSV/TSV folder schedules stream files to the API, which derives byte
-budgets from current server memory and storage before upload and execution.
-The helper's local settings file
+1,000,000 cells. Large CSV/TSV folder schedules stream files to the API, which
+derives byte budgets from current server memory and storage before upload and
+execution. The helper's local settings file
 contains selected folder/database paths, database identity and scan/retry
 state; its separate device credential is stored in Windows Credential
 Manager. The server stores a hash of that credential plus device,
-folder/database-registration and schedule-queue metadata. Removing a folder
-or database, or revoking the helper, pauses dependent schedules, but does not
-automatically erase previously uploaded snapshots, outputs or history.
+folder/database-registration, delivery and schedule-queue metadata. Removing
+a monitored or delivery folder, or revoking the helper, pauses dependent
+schedules, but does not automatically erase previously uploaded snapshots,
+outputs or history.
 Uninstalling the helper does not delete its local settings file or cloud data.
 Revoke the pairing and review/delete retained cloud data separately. The
 helper only runs while that Windows user is signed in and the computer is

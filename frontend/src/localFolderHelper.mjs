@@ -55,12 +55,28 @@ export function getLocalFolderHelperFolders() {
   return helperRequest('/v1/folders')
 }
 
+export function getLocalFolderHelperFiles() {
+  return helperRequest('/v1/files')
+}
+
 export function getLocalSQLiteHelperDatabases() {
   return helperRequest('/v1/sqlite-databases')
 }
 
+export function getLocalFolderHelperDeliveryFolders() {
+  return helperRequest('/v1/delivery-folders')
+}
+
 export function chooseLocalFolderForHelper() {
   return helperRequest('/v1/folders', { method: 'POST' })
+}
+
+export function chooseLocalDeliveryFolderForHelper() {
+  return helperRequest('/v1/delivery-folders', { method: 'POST' })
+}
+
+export function chooseLocalFileForHelper() {
+  return helperRequest('/v1/files', { method: 'POST' })
 }
 
 export function chooseLocalSQLiteDatabaseForHelper() {
@@ -83,8 +99,16 @@ export function removeLocalFolderHelperFolder(folderId) {
   return helperRequest(`/v1/folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' })
 }
 
+export function removeLocalFolderHelperFile(fileId) {
+  return helperRequest(`/v1/files/${encodeURIComponent(fileId)}`, { method: 'DELETE' })
+}
+
 export function removeLocalSQLiteHelperDatabase(databaseId) {
   return helperRequest(`/v1/sqlite-databases/${encodeURIComponent(databaseId)}`, { method: 'DELETE' })
+}
+
+export function removeLocalFolderHelperDeliveryFolder(folderId) {
+  return helperRequest(`/v1/delivery-folders/${encodeURIComponent(folderId)}`, { method: 'DELETE' })
 }
 
 export function unpairLocalFolderHelper() {

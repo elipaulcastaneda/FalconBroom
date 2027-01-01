@@ -2,25 +2,35 @@
 
 The helper enables the browser app to monitor selected folders while Chrome is
 closed. It runs as the signed-in Windows user, periodically uploads changed
-CSV, TSV and XLSX file snapshots to that user's encrypted account vault, and
-lets the existing cloud worker process queued snapshots on the schedule's next
-run. It is optional and does not change the desktop app.
+supported-file snapshots to that user's encrypted account vault, and lets the
+existing cloud worker process queued snapshots on the schedule's next run. It
+is optional and does not change the desktop app.
 
-The helper currently supports Windows only. It scans files directly inside
-each selected folder (not subfolders), accepts files up to 20 MiB normally,
-and waits until file size and modification time have remained stable for 60
-seconds. In the schedule's **Large CSV/TSV mode**, it accepts CSV/TSV files
-without a fixed byte-size limit and streams them to the API. The API calculates
-upload and run capacity from currently available server memory, commit and
-storage; capacity can change and the API can reject uploads or runs. That mode
-allows one input and the row, column, cell, transformation and worker-time
-restrictions described in the browser guide. Files in joined input folders
-are paired by filename stem, without regard to case, and cannot be combined
-with the large mode. Every input in one helper schedule must come from folders
-registered on the same helper. The helper polls every 15 seconds; a detected
-snapshot is queued in the cloud, but does not run until the schedule is due
-and the persistent workflow worker is available. Changing or deleting the
-original file does not alter a snapshot already uploaded.
+The helper currently supports Windows only. It scans supported files directly
+inside each selected folder (not subfolders), accepts files up to 20 MiB
+normally, and waits until file size and modification time have remained stable
+for 60 seconds. Supported folder and exact-file inputs are CSV, TSV, JSON,
+Parquet and XLSX. In the schedule's **Large CSV/TSV mode**, it accepts CSV/TSV
+files without a fixed byte-size limit and streams them to the API. The API
+calculates upload and run capacity from currently available server memory,
+commit and storage; capacity can change and the API can reject uploads or
+runs. That mode allows one input and the row, column, cell, transformation and
+worker-time restrictions described in the browser guide. Files in joined
+input folders are paired by filename stem, without regard to case, and cannot
+be combined with the large mode. Every input in one helper schedule must come
+from folders registered on the same helper. The helper polls every 15 seconds;
+a detected snapshot is queued in the cloud, but does not run until the schedule
+is due and the persistent workflow worker is available. Changing or deleting
+the original file does not alter a snapshot already uploaded.
+
+The helper can also monitor explicitly selected local files without scanning
+their containing folders. Exact-file schedules can use multiple inputs, but
+every file must be registered with the same helper. Choose **Choose a local
+file…**, upload a sample copy to the account vault for schedule review, and
+select the registered files as schedule inputs. The helper uploads a new
+snapshot after a selected file changes and remains stable; normal and
+large-mode size/resource rules still apply. Removing a registered file pauses
+its schedules for review.
 
 The helper can also monitor selected tables in local SQLite databases. It
 opens the database read-only, supports `.db`, `.sqlite` and `.sqlite3` files
@@ -78,7 +88,12 @@ account vault for cloud processing.
    same paired helper. Confirm the schedule appears in FalconBroom and that a
    synthetic changed file is uploaded and eventually processed before relying
    on real data.
-7. To monitor SQLite, choose **Add a SQLite database…** in the helper
+7. To monitor exact files, choose **Choose a local file…**, select each
+   intended CSV, TSV, JSON, Parquet or XLSX file in the native picker, and
+   upload a sample copy for every file when creating the schedule. All files
+   must be registered with the same helper. Verify with a synthetic file
+   change first. Removing a registered file pauses schedules that use it.
+8. To monitor SQLite, choose **Add a SQLite database…** in the helper
    controls, select the database in the Windows picker, choose a table, and
    upload its sample snapshot. Use that sample when configuring the schedule
    input and select the same helper database and table. The helper waits for
@@ -86,14 +101,29 @@ account vault for cloud processing.
    snapshot when the selected table's data changes. Verify with a synthetic
    database first. Do not include both SQLite tables and monitored folders in
    one helper schedule.
-8. For a large local CSV/TSV folder input, enable **Large CSV/TSV mode** on a
-   one-input schedule. The helper uploads the file to the account vault and
-   the cloud worker processes it; large-mode files are not processed locally.
+9. For a large local CSV/TSV folder or exact-file input, enable **Large
+   CSV/TSV mode** on a one-input schedule. The helper uploads the file to the
+   account vault and the cloud worker processes it; large-mode files are not
+   processed locally.
+10. To deliver scheduled outputs directly to a local folder, register a
+    destination using **Choose a delivery folder…**, then select that helper
+    folder and the output format when creating the schedule. The helper must
+    be running and paired for delivery. It downloads each queued output,
+    verifies its SHA-256 checksum, and publishes it without overwriting a
+    different existing file. For encrypted ZIP delivery, choose the option to
+    remember the passphrase: it is stored encrypted in the account workspace
+    so an unattended worker can create the archive while the browser is
+    closed. The service can access the passphrase during processing. If you do
+    not want it stored there, use another delivery method.
+11. Browser notifications are configured separately for each schedule. They
+    are checked only while the signed-in page remains open; they do not use
+    Web Push and are not delivered while Chrome is closed.
 
 The browser sends the current Supabase access token to the helper only during
 explicit pairing. The helper stores its separate device credential in Windows
-Credential Manager; its settings file stores the API address, folder paths,
-scan state and retry metadata under
+Credential Manager; its settings file stores the API address, selected folder
+and file paths, delivery-folder paths and identities, scan state and retry
+metadata under
 `%LOCALAPPDATA%\FalconBroom\LocalFolderHelper`. The API stores only a hash of
 the device credential in the encrypted cloud vault. The helper does not
 upload unsupported file types or recurse into subfolders. If a folder becomes
@@ -103,7 +133,7 @@ helper's status message in the schedule settings and its log at
 
 ## Manage, revoke and update
 
-- Remove an individual folder from the helper list in the browser settings.
+- Remove an individual folder or file from the helper list in the browser settings.
   Schedules that use it are paused for review. Their already-uploaded queue
   items remain in the account vault; inspect or skip those items before
   deciding what to do next. Create a new schedule after choosing a replacement

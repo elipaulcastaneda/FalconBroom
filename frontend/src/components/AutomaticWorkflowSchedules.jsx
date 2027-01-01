@@ -3,13 +3,19 @@ import { BACKEND } from '../config'
 import { workflowOperations } from '../workflowOperations.mjs'
 import { workflowHistoryTarget } from '../workflowPresentation.mjs'
 import {
+  chooseLocalDeliveryFolderForHelper,
+  chooseLocalFileForHelper,
   chooseLocalSQLiteDatabaseForHelper,
   chooseLocalFolderForHelper,
+  getLocalFolderHelperFiles,
   getLocalFolderHelperFolders,
+  getLocalFolderHelperDeliveryFolders,
   getLocalFolderHelperStatus,
   getLocalSQLiteHelperDatabases,
   getLocalSQLiteHelperTables,
   pairLocalFolderHelper,
+  removeLocalFolderHelperFile,
+  removeLocalFolderHelperDeliveryFolder,
   removeLocalFolderHelperFolder,
   removeLocalSQLiteHelperDatabase,
   snapshotLocalSQLiteHelperTable,
@@ -158,6 +164,27 @@ function ReconciliationReview({ schedule, request, jsonRequest, onSchedulesChang
       <p>Input: {preview.file}. Added: {preview.counts.added_rows}; changed: {preview.counts.changed_rows}; removed: {preview.counts.removed_rows}; unchanged: {preview.counts.unchanged_rows}.</p>
       <button disabled={busy} onClick={commit}>Commit after confirmation</button>
     </div>}
+    {browserMode && kind === 'helper_file' && <div>
+      <label>Exact monitored local file
+        <select value={selected.helper_file_id || ''} disabled={busy} onChange={event =>
+          updateInput(index, {
+            helper_device_id: helperStatus?.device_id,
+            helper_file_id: event.target.value,
+          })}>
+          <option value="">Choose a helper file</option>
+          {helperFiles.map(file => <option key={file.id} value={file.id}>{file.name}</option>)}
+        </select>
+      </label>
+      <label>Sample from the account vault
+        <select value={selected.sample_path || currentInputs[index]?.path || ''} disabled={busy} onChange={event =>
+          updateInput(index, { sample_path: event.target.value, path: event.target.value, sheet: '' })}>
+          <option value="">Choose a sample file</option>
+          {currentInputs[index]?.path && <option value={currentInputs[index].path}>{currentInputs[index].path.split(/[\\/]/).pop()}</option>}
+          {browserVaultFiles.map((file, fileIndex) => <option key={`${file.path}-${fileIndex}`} value={file.path}>{file.name}</option>)}
+        </select>
+      </label>
+      <p>The helper uploads a new snapshot when this exact file changes and remains stable. You can select one registered file for each workflow input; all files must use this paired helper. Large mode accepts one CSV/TSV input only.</p>
+    </div>}
   </details>
 }
 
@@ -244,15 +271,17 @@ function SchemaApproval({ schedule, request, jsonRequest, onSchedulesChanged }) 
   </section>
 }
 
-export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases, history, webMode = false, browserMode = false, helperAccountId = '', browserNotificationsEnabled = false, browserNotificationError = '', onBrowserNotificationsChange }) {
+export default function AutomaticWorkflowSchedules({ workflow, currentInputs, mapping, request, jsonRequest, revision, onSchedulesChanged, onRetentionChanged, setSchedulePassphrase, schedulePassphrases, history, webMode = false, browserMode = false, helperAccountId = '', browserNotificationError = '', onBrowserNotificationsChange }) {
   const [schedules, setSchedules] = useState([])
   const [schedulesLoaded, setSchedulesLoaded] = useState(false)
   const [scheduleLoadError, setScheduleLoadError] = useState('')
   const [inputs, setInputs] = useState([])
   const [browserVaultFiles, setBrowserVaultFiles] = useState([])
   const [helperStatus, setHelperStatus] = useState(null)
+  const [helperFiles, setHelperFiles] = useState([])
   const [helperFolders, setHelperFolders] = useState([])
   const [helperDatabases, setHelperDatabases] = useState([])
+  const [helperDeliveryFolders, setHelperDeliveryFolders] = useState([])
   const [helperError, setHelperError] = useState('')
   const [helperBusy, setHelperBusy] = useState(false)
   const [firstDue, setFirstDue] = useState('')
@@ -268,6 +297,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const [delivery, setDelivery] = useState(false)
   const [folder, setFolder] = useState('')
   const [folderIdentity, setFolderIdentity] = useState(null)
+  const [helperDeliveryFolderId, setHelperDeliveryFolderId] = useState('')
   const [deliveryFormat, setDeliveryFormat] = useState('plaintext')
   const [deliveryOutputs, setDeliveryOutputs] = useState([])
   const [password, setPassword] = useState('')
@@ -292,7 +322,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   const calendar = { timezone: calendarZone.trim(), start_date: calendarDate, time: calendarTime, kind: calendarKind,
     ...(calendarKind === 'weekly' ? { weekdays } : { day: monthDay === 'last' ? 'last' : Number(monthDay) }) }
   const calendarContext = JSON.stringify(calendar)
-  const confirmationContext = JSON.stringify([workflow?.id, currentInputs, mapping, inputs, firstDue, interval, scheduleMode, calendarContext, delivery, folder, folderIdentity, deliveryFormat, deliveryOutputs, rememberPassphrase, allowExtra, largeCsvInputs, warnUnmatched, freshnessHours, incrementalKey])
+  const confirmationContext = JSON.stringify([workflow?.id, currentInputs, mapping, inputs, firstDue, interval, scheduleMode, calendarContext, delivery, folder, folderIdentity, helperDeliveryFolderId, deliveryFormat, deliveryOutputs, rememberPassphrase, allowExtra, largeCsvInputs, warnUnmatched, freshnessHours, incrementalKey])
   const confirmed = confirm === confirmationContext
   const overview = workflowOperations(schedules)
   const visibleSchedules = overview.entries.filter(entry =>
@@ -303,21 +333,29 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       const status = await getLocalFolderHelperStatus()
       setHelperStatus(status)
       if (status.paired) {
-        const [folderResult, databaseResult] = await Promise.all([
+        const [fileResult, folderResult, databaseResult, deliveryFolderResult] = await Promise.all([
+          getLocalFolderHelperFiles(),
           getLocalFolderHelperFolders(),
           getLocalSQLiteHelperDatabases(),
+          getLocalFolderHelperDeliveryFolders(),
         ])
+        setHelperFiles(fileResult.files || [])
         setHelperFolders(folderResult.folders || [])
         setHelperDatabases(databaseResult.databases || [])
+        setHelperDeliveryFolders(deliveryFolderResult.folders || [])
       } else {
+        setHelperFiles([])
         setHelperFolders([])
         setHelperDatabases([])
+        setHelperDeliveryFolders([])
       }
       setHelperError('')
     } catch (error) {
       setHelperStatus(null)
+      setHelperFiles([])
       setHelperFolders([])
       setHelperDatabases([])
+      setHelperDeliveryFolders([])
       setHelperError(error.message || String(error))
     }
   }
@@ -345,6 +383,62 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     try {
       const result = await chooseLocalFolderForHelper()
       if (!result.cancelled) await refreshLocalHelper()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function addHelperDeliveryFolder() {
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      const result = await chooseLocalDeliveryFolderForHelper()
+      if (!result.cancelled) await refreshLocalHelper()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function removeHelperDeliveryFolder(folder) {
+    if (!window.confirm(`Remove "${folder.name}" as a scheduled output destination? Schedules using it will pause; queued outputs remain available on the helper.`)) return
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      await removeLocalFolderHelperDeliveryFolder(folder.id)
+      await refreshLocalHelper()
+      onSchedulesChanged()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function addHelperFile() {
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      const result = await chooseLocalFileForHelper()
+      if (!result.cancelled) await refreshLocalHelper()
+    } catch (error) {
+      setHelperError(error.message || String(error))
+    } finally {
+      setHelperBusy(false)
+    }
+  }
+
+  async function removeHelperFile(file) {
+    if (!window.confirm(`Remove "${file.name}" from this helper? Schedules using it will be paused; already queued inputs remain in your account vault.`)) return
+    setHelperBusy(true)
+    setHelperError('')
+    try {
+      await removeLocalFolderHelperFile(file.id)
+      await refreshLocalHelper()
+      onSchedulesChanged()
     } catch (error) {
       setHelperError(error.message || String(error))
     } finally {
@@ -502,14 +596,14 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
   async function uploadBrowserFiles(fileList) {
     const files = Array.from(fileList || [])
     if (!files.length) return
-    const recognized = files.filter(file => /\.(csv|tsv|xlsx)$/i.test(file.name))
+    const recognized = files.filter(file => /\.(csv|tsv|json|parquet|xlsx)$/i.test(file.name))
     const supported = recognized.filter(file => file.size <= 20 * 1024 * 1024)
     const largeFiles = recognized.filter(file => file.size > 20 * 1024 * 1024)
     const skipped = files.filter(file => !recognized.includes(file))
     if (!supported.length) {
       setError(largeFiles.length
         ? `Files over 20 MiB require the large CSV/TSV upload control: ${largeFiles.map(file => file.name).join(', ')}.`
-        : skipped.length ? `No supported files selected. Skipped: ${skipped.map(file => file.name).join(', ')}.` : 'Choose CSV, TSV, or XLSX files.')
+        : skipped.length ? `No supported files selected. Skipped: ${skipped.map(file => file.name).join(', ')}.` : 'Choose CSV, TSV, JSON, Parquet, or XLSX files.')
       return
     }
     setBusy(true)
@@ -607,18 +701,6 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     }
   }
 
-  async function toggleBrowserNotifications() {
-    if (!onBrowserNotificationsChange) return
-    setError('')
-    setMessage('')
-    try {
-      await onBrowserNotificationsChange(!browserNotificationsEnabled)
-      setMessage(browserNotificationsEnabled ? 'Browser notifications turned off.' : 'Browser notifications enabled while FalconBroom is open.')
-    } catch (error) {
-      setError(error.message || String(error))
-    }
-  }
-
   async function save() {
     setBusy(true)
     setError('')
@@ -632,7 +714,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         const kind = selected.kind || 'vault'
         const path = kind === 'vault'
           ? selected.path || currentInputs[index]?.path
-          : kind === 'helper_folder' || kind === 'helper_sqlite'
+          : kind === 'helper_folder' || kind === 'helper_file' || kind === 'helper_sqlite'
             ? selected.sample_path || selected.path || currentInputs[index]?.path
             : selected.path
         if (!path) throw new Error(`Choose input ${index + 1}.`)
@@ -649,6 +731,13 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         )) {
           throw new Error(`Choose a paired SQLite database, table, and uploaded sample for input ${index + 1}.`)
         }
+        if (kind === 'helper_file' && (
+          !helperStatus?.device_id || selected.helper_device_id !== helperStatus.device_id
+          || !helperFiles.some(file => file.id === selected.helper_file_id)
+          || !selected.sample_path
+        )) {
+          throw new Error(`Choose a registered local file and uploaded sample for input ${index + 1}.`)
+        }
         if (kind === 'folder' && (!selected.folderIdentity || !currentInputs[index]?.path)) {
           throw new Error(`Choose a folder and upload a sample for input ${index + 1}.`)
         }
@@ -663,6 +752,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           helper_database_id: selected.helper_database_id, table_name: selected.table_name,
           sheet_name: null,
         }
+        if (kind === 'helper_file') return {
+          kind, path, sample_path: path, helper_device_id: selected.helper_device_id,
+          helper_file_id: selected.helper_file_id,
+          sheet_name: (selected.sheet ?? currentInputs[index]?.sheet ?? '').trim() || null,
+        }
         return { kind, path, sheet_name: (selected.sheet ?? currentInputs[index]?.sheet ?? '').trim() || null,
           ...(kind === 'sqlite' ? { table_name: selected.tableName } : {}),
           ...(kind === 'folder' ? { folder_identity: selected.folderIdentity, sample_path: currentInputs[index].path } : {}) }
@@ -671,11 +765,18 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           && selectedInputs.some(input => input.kind !== 'helper_folder')) {
         throw new Error('All inputs in a local-folder schedule must use folders from this paired helper.')
       }
-      if (delivery && (!folder || !folderIdentity)) throw new Error('Choose and verify a local delivery folder.')
+      if (delivery && browserMode && (
+        !helperStatus?.device_id
+        || !helperDeliveryFolders.some(item => item.id === helperDeliveryFolderId)
+      )) throw new Error('Choose a scheduled-output folder registered on the paired local helper.')
+      if (delivery && !browserMode && (!folder || !folderIdentity)) throw new Error('Choose and verify a local delivery folder.')
       if (delivery && workflow.branch_graph && !deliveryOutputs.length) throw new Error('Choose at least one named output for delivery.')
       if (delivery && deliveryFormat === 'encrypted_zip') validatePassphrase(password, passwordConfirmation)
+      if (delivery && browserMode && deliveryFormat === 'encrypted_zip' && !rememberPassphrase) {
+        throw new Error('Browser scheduled encrypted delivery needs the passphrase stored encrypted in the account workspace.')
+      }
       const remember = delivery && deliveryFormat === 'encrypted_zip' && rememberPassphrase
-      if (remember) requireLocalBackend()
+      if (remember && !browserMode) requireLocalBackend()
       const columnMapping = Object.fromEntries(Object.entries(mapping).filter(([, value]) => value))
       if (freshnessHours && (!Number.isInteger(Number(freshnessHours)) || Number(freshnessHours) < 1 || Number(freshnessHours) > 8760)) {
         throw new Error('Freshness must be a whole number between 1 and 8760 hours.')
@@ -683,8 +784,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       const result = await jsonRequest(request, endpoint, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workflow_id: workflow.id, inputs: selectedInputs, column_mapping: columnMapping,
-          first_due: due.toISOString(), interval_days: Number(interval), ...(scheduleMode === 'calendar' ? { calendar } : {}), output_folder: delivery ? folder : null,
-          output_folder_identity: delivery ? folderIdentity : null,
+          first_due: due.toISOString(), interval_days: Number(interval), ...(scheduleMode === 'calendar' ? { calendar } : {}),
+          output_folder: delivery && !browserMode ? folder : null,
+          output_folder_identity: delivery && !browserMode ? folderIdentity : null,
+          helper_delivery_device_id: delivery && browserMode ? helperStatus.device_id : null,
+          helper_delivery_folder_id: delivery && browserMode ? helperDeliveryFolderId : null,
           delivery_format: delivery ? deliveryFormat : 'plaintext', delivery_outputs: delivery ? deliveryOutputs : [], allow_extra_columns: allowExtra, warn_unmatched_joins: warnUnmatched && templates.length > 0,
           large_csv_inputs: largeCsvInputs,
           incremental_key: workflow.branch_graph ? null : incrementalKey.trim() || null,
@@ -715,11 +819,18 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     if (action === 'mark-processed' && !window.confirm('Mark this input set as processed without running it again? Check history and delivery first; an unfinished run will not be retried.')) return
     if (action === 'retry-input' && !window.confirm('Retry this input set? If the interrupted run completed, this can produce duplicate outputs or deliveries. Check history first.')) return
     if (action === 'retry-connection' && !window.confirm('Review the connected run in history first. If it completed, the app will record it instead of running it again; otherwise the queued input will be retried. Continue?')) return
-    if (action === 'enable-notifications' && !window.confirm('Allow generic Windows notifications for this schedule? Windows may retain notifications after sign-out. They will not contain workflow names, filenames or row data.')) return
+    if (action === 'enable-notifications') {
+      const platform = browserMode ? 'browser' : 'Windows'
+      if (!window.confirm(`Allow generic ${platform} notifications for this schedule? They will not contain workflow names, filenames or row data.`)) return
+    }
     setBusy(true)
     setError('')
     setMessage('')
     try {
+      if (action === 'enable-notifications' && browserMode) {
+        if (!onBrowserNotificationsChange) throw new Error('Browser notification settings are unavailable.')
+        await onBrowserNotificationsChange(true)
+      }
       await jsonRequest(request, `${endpoint}/${encodeURIComponent(schedule.id)}/${action}`, {
         method: 'POST', ...(['mark-processed', 'retry-input', 'retry-connection', 'enable-notifications'].includes(action)
           ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirm: true }) } : {}),
@@ -978,7 +1089,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
     </fieldset>}
     {browserMode && <details className="workflow-schedule-group" open>
       <summary>Optional local folder helper</summary>
-      <p>Pair the separately installed Windows helper to monitor folders while Chrome is closed. It uploads stable CSV, TSV and XLSX file snapshots to this account’s encrypted vault; the cloud worker runs queued snapshots. It does not upload unsupported file types.</p>
+      <p>Pair the separately installed Windows helper to monitor exact local files or selected folders while Chrome is closed. It uploads stable CSV, TSV, JSON, Parquet and XLSX snapshots to this account’s encrypted vault; the cloud worker runs queued snapshots. The helper can also deliver completed schedules to a folder you explicitly register here.</p>
       {helperStatus?.paired
         ? <p role="status">Paired helper: {helperStatus.device_id}. The helper checks folders every 15 seconds and waits 60 seconds for files to settle.</p>
         : helperStatus?.pairing_code
@@ -986,6 +1097,12 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           : !helperError && <p role="status">Checking whether the helper is running…</p>}
       {helperStatus?.paired
         ? <div>
+          <button type="button" disabled={helperBusy} onClick={addHelperFile}>Choose an exact local file…</button>
+          {helperFiles.length > 0
+            ? <ul>{helperFiles.map(file => <li key={file.id}>{file.name}{' '}
+              <button type="button" disabled={helperBusy} onClick={() => removeHelperFile(file)}>Remove file</button>
+            </li>)}</ul>
+            : <p>No exact local files registered yet.</p>}
           <button type="button" disabled={helperBusy} onClick={addHelperFolder}>Choose a local folder…</button>
           <button type="button" disabled={helperBusy} onClick={revokeHelper}>Revoke pairing</button>
           {helperFolders.length > 0
@@ -999,18 +1116,21 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
               <button type="button" disabled={helperBusy} onClick={() => removeHelperSQLiteDatabase(database)}>Remove database</button>
             </li>)}</ul>
             : <p>No SQLite databases registered yet.</p>}
+          <button type="button" disabled={helperBusy} onClick={addHelperDeliveryFolder}>Choose a scheduled-output folder…</button>
+          {helperDeliveryFolders.length > 0
+            ? <ul>{helperDeliveryFolders.map(folder => <li key={folder.id}>{folder.name}{' '}
+              <button type="button" disabled={helperBusy} onClick={() => removeHelperDeliveryFolder(folder)}>Remove destination</button>
+            </li>)}</ul>
+            : <p>No local output destinations registered yet.</p>}
         </div>
         : <button type="button" disabled={helperBusy || !helperStatus?.pairing_code || !helperAccountId} onClick={pairHelper}>Pair this computer</button>}
       {helperStatus?.last_error && <p role="alert">Helper status: {helperStatus.last_error}</p>}
       {helperError && <p role="alert">{helperError}</p>}
-      <p>Stable SQLite table snapshots and folder inputs are uploaded to the encrypted account vault. Removing a source pauses its schedules but does not delete queued snapshots, outputs or history.</p>
+      <p>Stable file, SQLite table and folder snapshots are uploaded to the encrypted account vault. Removing a source pauses its schedules but does not delete queued snapshots, outputs or history.</p>
     </details>}
     <p>Retention cleanup is reviewed and confirmed item by item, not automatic. External copies and backups remain.{!webMode && ' Optional Windows notifications use a generic message that Windows may retain after sign-out.'}</p>
-    {webMode && <div>
-      <p>Browser notifications are generic and work only while this signed-in page is open. They do not use Web Push and will not arrive while Chrome is closed.</p>
-      <button type="button" disabled={busy} onClick={toggleBrowserNotifications}>
-        {browserNotificationsEnabled ? 'Turn off browser notifications' : 'Turn on browser notifications'}
-      </button>
+    {browserMode && <div>
+      <p>Browser notifications are configured per schedule. They are generic and checked only while this signed-in page is open; they do not use Web Push and will not arrive while the browser is closed.</p>
       {browserNotificationError && <p role="alert">{browserNotificationError}</p>}
     </div>}
     {workflow?.status === 'approved' ? <div>
@@ -1020,11 +1140,11 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       <legend>1. Inputs</legend>
       {webMode && <div>
         <label>Upload files to the account vault
-          <input type="file" accept=".csv,.tsv,.xlsx" multiple disabled={busy}
+        <input type="file" accept=".csv,.tsv,.json,.parquet,.xlsx" multiple disabled={busy}
             onChange={event => { uploadBrowserFiles(event.target.files); event.target.value = '' }} />
         </label>
         <label>Upload a folder’s files
-          <input type="file" accept=".csv,.tsv,.xlsx" multiple disabled={busy}
+          <input type="file" accept=".csv,.tsv,.json,.parquet,.xlsx" multiple disabled={busy}
             ref={element => { if (element) element.setAttribute('webkitdirectory', '') }}
             onChange={event => { uploadBrowserFiles(event.target.files); event.target.value = '' }} />
         </label>
@@ -1032,7 +1152,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           <input type="file" accept=".csv,.tsv" disabled={busy || !workflow?.id}
             onChange={event => { uploadLargeBrowserFile(event.target.files?.[0]); event.target.value = '' }} />
         </label>
-        <p>Scheduled runs use uploaded copies in your encrypted account vault. Standard uploads are limited to 20 MiB. Large CSV/TSV uploads require the explicit large-input option below and are limited by current API memory and storage; available capacity can change. Folder structure is not retained and later local changes do not update uploaded copies.</p>
+        <p>Vault schedules use uploaded copies. For unattended monitoring of a changing exact local file or folder, pair the optional Windows helper below; its uploaded snapshots are processed in the cloud. Standard uploads are limited to 20 MiB. Large CSV/TSV uploads require the explicit large-input option below and are limited by current API memory and storage; available capacity can change. Folder structure is not retained in manual uploads.</p>
       </div>}
       {Array.from({ length: templates.length + 1 }, (_, index) => {
         const selected = inputs[index] || {}
@@ -1046,7 +1166,12 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
               kind: event.target.value,
               path: event.target.value === 'helper_folder' ? currentInputs[index]?.path || '' : '',
               sample_path: event.target.value === 'helper_folder' ? currentInputs[index]?.path || '' : '',
-              helper_device_id: event.target.value === 'helper_folder' ? helperStatus?.device_id : undefined,
+              ...(event.target.value === 'helper_file' ? {
+                path: currentInputs[index]?.path || '',
+                sample_path: currentInputs[index]?.path || '',
+              } : {}),
+              helper_device_id: ['helper_file', 'helper_folder'].includes(event.target.value) ? helperStatus?.device_id : undefined,
+              helper_file_id: event.target.value === 'helper_file' ? '' : undefined,
               helper_folder_id: '',
               helper_database_id: '',
               sqlite_tables: [],
@@ -1055,6 +1180,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             })}>
               <option value="vault">Use the uploaded vault input above</option>
               {browserMode && helperStatus?.paired && helperFolders.length > 0 && <option value="helper_folder">Monitor a folder with the local helper</option>}
+              {browserMode && helperStatus?.paired && helperFiles.length > 0 && <option value="helper_file">Monitor an exact local file with the helper</option>}
               {browserMode && helperStatus?.paired && helperDatabases.length > 0 && <option value="helper_sqlite">Monitor a SQLite table with the local helper</option>}
               {!webMode && <option value="local">Use an exact local file</option>}
               {!webMode && <option value="folder">Scan a local folder</option>}
@@ -1207,7 +1333,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
       </label>}
       {!webMode && <p>Checks local file modification times and, for each folder, its newest supported file; empty or unavailable folders also alert. Vault inputs are not monitored. Checks happen only while this app is open and signed in; timestamps do not prove data completeness.</p>}
       </fieldset>
-      {!webMode && <>
+      {(browserMode || !webMode) && <>
       <fieldset className="workflow-schedule-group">
       <legend>4. Optional delivery</legend>
       <label><input type="checkbox" checked={delivery} disabled={busy} onChange={event => { setDelivery(event.target.checked); setConfirm(false) }} /> Also save a copy to a local folder</label>
@@ -1226,14 +1352,26 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         <label>Delivery format <select value={deliveryFormat} disabled={busy} onChange={event => { setDeliveryFormat(event.target.value); setConfirm(false) }}>
           <option value="plaintext">{workflow.branch_graph ? 'Unencrypted ZIP' : 'Unencrypted copy'}</option><option value="encrypted_zip">AES-256 encrypted ZIP</option>
         </select></label>
-        <p>{deliveryFormat === 'plaintext' ? 'Folder copies are plaintext and may be synced by other software.' : 'Without device storage, enter the ZIP passphrase again after sign-out or restart. ZIP filenames and archive entry names are not encrypted; use a strong passphrase and keep it separately.'} Existing files are never overwritten.</p>
+        <p>{deliveryFormat === 'plaintext' ? 'Folder copies are plaintext and may be synced by other software.' : 'ZIP filenames and archive entry names are not encrypted; use a strong passphrase and keep it separately.'} Existing files are never overwritten.</p>
         {deliveryFormat === 'encrypted_zip' && <div>
           <label>ZIP passphrase <input type="password" autoComplete="new-password" value={password} disabled={busy} onChange={event => { setPassword(event.target.value); setConfirm(false) }} /></label>
           <label>Confirm ZIP passphrase <input type="password" autoComplete="new-password" value={passwordConfirmation} disabled={busy} onChange={event => { setPasswordConfirmation(event.target.value); setConfirm(false) }} /></label>
-          <label><input type="checkbox" checked={rememberPassphrase} disabled={busy} onChange={event => { setRememberPassphrase(event.target.checked); setConfirm(false) }} /> Remember this passphrase on this device for this schedule</label>
-          <p>Remembered passphrases are encrypted in your account workspace. Someone controlling your Windows account or malicious software running as you may be able to access them.</p>
+          <label><input type="checkbox" checked={rememberPassphrase} disabled={busy} onChange={event => { setRememberPassphrase(event.target.checked); setConfirm(false) }} /> Remember this passphrase for this schedule</label>
+          <p>{browserMode
+            ? 'The passphrase is stored encrypted at rest in the account workspace so the cloud worker can create scheduled ZIPs. The service can access it while processing; this is not end-to-end encryption.'
+            : 'Remembered passphrases are encrypted in your account workspace. Someone controlling your Windows account or malicious software running as you may be able to access them.'}</p>
         </div>}
-        <button disabled={busy} onClick={async () => {
+        {browserMode
+          ? <label>Output folder on paired helper
+            <select value={helperDeliveryFolderId} disabled={busy || !helperStatus?.paired} onChange={event => {
+              setHelperDeliveryFolderId(event.target.value)
+              setConfirm(false)
+            }}>
+              <option value="">Choose a registered output folder</option>
+              {helperDeliveryFolders.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            </select>
+          </label>
+          : <div><button disabled={busy} onClick={async () => {
           setBusy(true)
           try {
             const chosen = await window.__TAURI_INTERNALS__.invoke('choose_workflow_folder')
@@ -1250,7 +1388,7 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
             }
           } catch (err) { setError(String(err)) } finally { setBusy(false) }
         }}>Choose delivery folder</button> {folder}
-        {folderIdentity && <p>Volume: {folderIdentity.volume}; folder ID: {folderIdentity.file_id}. Verify these details before authorizing.</p>}
+        {folderIdentity && <p>Volume: {folderIdentity.volume}; folder ID: {folderIdentity.file_id}. Verify these details before authorizing.</p>}</div>}
       </div>}
       </fieldset>
       </>}
@@ -1286,17 +1424,24 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
           return <div key={index}>Input {index + 1}: {helperSource
             ? helperSource.kind === 'sqlite'
               ? `monitored SQLite table ${helperSource.database_name}.${helperSource.table_name}`
-              : `monitored folder ${helperSource.name}`
+              : helperSource.kind === 'file'
+                ? `monitored local file ${helperSource.name}`
+                : `monitored folder ${helperSource.name}`
             : input.kind === 'local' ? 'local file' : input.kind === 'folder' ? 'local folder' : input.kind === 'sqlite' ? 'SQLite database' : 'vault input'}
             {!helperSource && ` ${input.path}`}{input.sheet_name ? `, sheet ${input.sheet_name}` : ''}{input.table_name ? `, table ${input.table_name}` : ''}
           </div>
         })}
-        {schedule.local_helper && <div>
-          <strong>Monitored local-folder queue:</strong> {schedule.local_folder_queue_count || 0} input set(s) waiting for the cloud worker.
-          {schedule.local_folder_queue?.length > 0 && <ul>{schedule.local_folder_queue.map(item => <li key={item.id}>
-            {item.input_names.join(', ')} · detected {new Date(item.created_at).toLocaleString()} · {item.attempts} attempt(s)
-            <button disabled={busy || schedule.state === 'running'} onClick={() => skipLocalFolderInput(schedule, item)}>Skip queued input</button>
-          </li>)}</ul>}
+        {schedule.local_helper && (schedule.local_helper.sources?.length > 0 || schedule.local_helper.delivery_folder) && <div>
+          {schedule.local_helper.sources?.length > 0 && <>
+            <strong>Monitored local-folder queue:</strong> {schedule.local_folder_queue_count || 0} input set(s) waiting for the cloud worker.
+            {schedule.local_folder_queue?.length > 0 && <ul>{schedule.local_folder_queue.map(item => <li key={item.id}>
+              {item.input_names.join(', ')} · detected {new Date(item.created_at).toLocaleString()} · {item.attempts} attempt(s)
+              <button disabled={busy || schedule.state === 'running'} onClick={() => skipLocalFolderInput(schedule, item)}>Skip queued input</button>
+            </li>)}</ul>}
+          </>}
+          {schedule.local_helper.delivery_folder && <div>
+            Scheduled output folder: {schedule.local_helper.delivery_folder.name} · {schedule.local_delivery_queue_count || 0} output(s) waiting for this helper.
+          </div>}
         </div>}
         {schedule.folder_pending && <div role="alert">Input requiring review: {schedule.folder_pending.name}{schedule.folder_pending.run_id ? `; run ID ${schedule.folder_pending.run_id}` : '; no run ID was recorded'}. Check run history and any delivery before choosing how to reconcile.</div>}
         {schedule.connection_backlog?.outbox_pending > 0 && <div role="alert">Upstream connection outbox: {schedule.connection_backlog.outbox_pending} item(s) still need dispatch; the scheduler will retry.
@@ -1334,21 +1479,29 @@ export default function AutomaticWorkflowSchedules({ workflow, currentInputs, ma
         {schedule.incremental_key && <div>Change report key: {schedule.incremental_key}</div>}
         {schedule.freshness_alert && <div role="alert">Input freshness warning: {schedule.freshness_alert.issues.map(issue => `input ${issue.input}: ${issue.status.replaceAll('_', ' ')}`).join('; ')}.</div>}
         <ReconciliationReview schedule={schedule} request={request} jsonRequest={jsonRequest} onSchedulesChanged={onSchedulesChanged} />
-        {!webMode && <div>Windows notifications: {schedule.windows_notifications ? 'on' : 'off'}.
+        <div>{browserMode ? 'Browser' : 'Windows'} notifications: {schedule.windows_notifications ? 'on' : 'off'}.
           <button disabled={busy} onClick={() => change(schedule, schedule.windows_notifications ? 'disable-notifications' : 'enable-notifications')}>
-            {schedule.windows_notifications ? 'Turn off Windows notifications' : 'Turn on Windows notifications'}
+            {schedule.windows_notifications
+              ? `Turn off ${browserMode ? 'browser' : 'Windows'} notifications`
+              : `Turn on ${browserMode ? 'browser' : 'Windows'} notifications`}
           </button>
-        </div>}
+        </div>
         {schedule.last_relationship_warning && <div role="alert">Latest relationship warning: {schedule.last_relationship_warning.unmatched_rows} unmatched join-stage row(s), run {schedule.last_relationship_warning.run_id}. Review history.</div>}
         <details><summary>Saved input columns and mappings</summary>
           {schedule.input_columns.map((columns, index) => <div key={index}>Input {index + 1}: {columns.join(', ')}</div>)}
           <div>Mappings: {Object.entries(schedule.column_mapping).map(([name, value]) => `${name} → ${value}`).join(', ') || 'by name'}</div>
           {schedule.extra_columns?.map((columns, index) => columns.length > 0 && <div key={index}>Additional input {index + 1} columns: {columns.join(', ')}</div>)}
         </details>
-        <div>Delivery: {schedule.output_folder ? `${schedule.delivery_format === 'encrypted_zip' ? 'encrypted ZIP' : 'unencrypted copy'} to ${schedule.output_folder}` : 'encrypted vault only'}</div>
+        <div>Delivery: {schedule.local_helper?.delivery_folder
+          ? `${schedule.delivery_format === 'encrypted_zip' ? 'encrypted ZIP' : 'unencrypted copy'} to helper folder ${schedule.local_helper.delivery_folder.name}`
+          : schedule.output_folder
+            ? `${schedule.delivery_format === 'encrypted_zip' ? 'encrypted ZIP' : 'unencrypted copy'} to ${schedule.output_folder}`
+            : 'encrypted vault only'}</div>
         {schedule.delivery_outputs?.length > 0 && <div>ZIP outputs: {schedule.delivery_outputs.join(', ')}</div>}
         {schedule.delivery_format === 'encrypted_zip' && <div>
-          <p>{schedule.passphrase_remembered ? 'A passphrase is saved encrypted on this device.' : 'No passphrase is saved on this device.'} {schedulePassphrases[schedule.id] ? 'A session passphrase is also set and takes precedence.' : 'No session passphrase is set.'} The schedule pauses before running if neither is available. A different passphrase changes future ZIPs, not existing ones.</p>
+          <p>{schedule.passphrase_remembered
+            ? browserMode ? 'A passphrase is saved encrypted at rest in the account workspace.' : 'A passphrase is saved encrypted on this device.'
+            : 'No passphrase is saved for this schedule.'} {schedulePassphrases[schedule.id] ? 'A session passphrase is also set and takes precedence.' : 'No session passphrase is set.'} The schedule pauses before running if neither is available. A different passphrase changes future ZIPs, not existing ones.</p>
           <label>ZIP passphrase <input type="password" autoComplete="new-password" disabled={busy} value={sessionPasswords[schedule.id]?.password || ''} onChange={event => setSessionPasswords(current => ({ ...current, [schedule.id]: { ...current[schedule.id], password: event.target.value } }))} /></label>
           <label>Confirm ZIP passphrase <input type="password" autoComplete="new-password" disabled={busy} value={sessionPasswords[schedule.id]?.confirmation || ''} onChange={event => setSessionPasswords(current => ({ ...current, [schedule.id]: { ...current[schedule.id], confirmation: event.target.value } }))} /></label>
           <button disabled={busy} onClick={() => {

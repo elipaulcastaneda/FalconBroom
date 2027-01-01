@@ -43,7 +43,7 @@ These describe the project's capabilities and intended workflows; the downloadab
 | [Installation](docs/installation.md) | Windows beta download and evaluation guidance |
 | [Desktop user guide](docs/desktop-user-guide.md) | Source, Uploads, Joins, Workflows and Settings in the Windows app |
 | [Browser user guide](docs/browser-user-guide.md) | Browser uploads, schedules, downloads and notifications |
-| [Local-folder helper](docs/local-folder-helper.md) | Optional Windows helper for browser folder and SQLite monitoring |
+| [Local-folder helper](docs/local-folder-helper.md) | Optional Windows helper for browser local inputs and scheduled output delivery |
 | [Browser deployment](docs/browser-mvp-deployment.md) | Browser app, API and persistent worker deployment |
 | [Workflow testing](docs/workflow-testing.md) | Step-by-step desktop workflow tests and button locations |
 | [Prompt guide](docs/prompt-guide.md) | Natural-language instructions and examples |
@@ -52,6 +52,7 @@ These describe the project's capabilities and intended workflows; the downloadab
 | [API reference](docs/api-reference.md) | Existing API examples and interactive API documentation |
 | [Building](docs/building.md) | Packaging notes and installer build guidance |
 | [Security](docs/security.md) | Current-source security notes, limitations and release checks |
+| [Browser testing](docs/browser-testing.md) | Browser, cloud-backup and local-helper verification |
 
 ## Beta limitations and privacy
 
@@ -73,7 +74,14 @@ For build instructions, see [Development](docs/development.md) and
 The source also contains an optional browser build and cloud API workflow.
 This does not mean the browser app or API is deployed or production-ready;
 see the [browser deployment guide](docs/browser-mvp-deployment.md) and
-[browser user guide](docs/browser-user-guide.md).
+[browser user guide](docs/browser-user-guide.md). The browser version supports
+cloud-account workflows, resource-aware large CSV/TSV schedules, encrypted
+account backup/restore, per-schedule page-open notifications, and optional
+Windows-helper monitoring of local files, folders and SQLite tables with
+scheduled local-folder output delivery. The helper, API/worker and website are
+separate release components; use the
+[browser testing guide](docs/browser-testing.md) before relying on their
+combined behavior.
 
 - In Workflows, use the section links to reach the run, review, history, reminder, operations overview and automatic-schedule areas. After selecting a version, open **Inspect steps, joins, branches and editing options** to review its configuration or create a new draft; **Synthetic workflow test cases** is directly below it. Approve a reviewed draft before running it. Upload and match a file, then choose **Validate and review**; the review appears next, with **Confirm and run**. Find output downloads and comparisons under **Workflow run history and export**. Join inputs are configured during column matching.
 - Archived workflow versions are hidden unless **Show archived versions** is selected. An archived version can be permanently deleted after confirmation, once its reminders and automatic schedules are removed; the last version also requires deleting shared synthetic test cases first. Other versions, saved join snapshots, run history, outputs, uploads and external copies remain.

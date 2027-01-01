@@ -1,12 +1,122 @@
 import asyncio
+import hashlib
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from fbroom import local_folder_helper
 from fbroom import workflow_schedule_files, workflow_sqlite
+
+
+def _delivery_client(payload, response_hash):
+    class DownloadResponse:
+        is_success = True
+        headers = {"X-FalconBroom-SHA256": response_hash}
+
+        async def aiter_bytes(self, chunk_size):
+            yield payload
+
+    class StreamContext:
+        async def __aenter__(self):
+            return DownloadResponse()
+
+        async def __aexit__(self, *_):
+            return False
+
+    class Client:
+        stream_calls = 0
+        acknowledgements = 0
+
+        def stream(self, *_args, **_kwargs):
+            self.stream_calls += 1
+            return StreamContext()
+
+        async def post(self, *_args, **_kwargs):
+            self.acknowledgements += 1
+            return type("Ack", (), {"is_success": True})()
+
+    return Client()
+
+
+def _delivery_fixture(folder, payload):
+    digest = hashlib.sha256(payload).hexdigest()
+    delivery_id = "d" * 32
+    return (
+        {
+            "api_url": "https://api.example",
+            "device_id": "device",
+            "delivery_folders": [{"id": "f" * 32, "path": str(folder), "identity": {"id": "folder"}}],
+        },
+        {
+            "id": "schedule",
+            "deliveries": [{
+                "id": delivery_id, "filename": "result.csv", "sha256": digest,
+            }],
+            "delivery_folder": {"id": "f" * 32},
+        },
+    )
+
+
+def test_helper_local_delivery_verifies_download_and_acknowledges_matching_duplicate(tmp_path, monkeypatch):
+    payload = b"name,value\nAlice,1\n"
+    folder = tmp_path / "destination"
+    folder.mkdir()
+    config_path = tmp_path / "helper" / "settings.json"
+    monkeypatch.setattr(local_folder_helper, "_CONFIG_PATH", config_path)
+    monkeypatch.setattr(
+        local_folder_helper, "_validated_folder",
+        lambda path, identity: (Path(path), identity),
+    )
+    monkeypatch.setattr(local_folder_helper, "_headers", lambda _config: {})
+
+    def publish_file(folder_path, filename, temporary, _identity, _temporary_name):
+        with (Path(folder_path) / filename).open("xb") as output:
+            output.write(Path(temporary).read_bytes())
+
+    monkeypatch.setattr(local_folder_helper.workflow_delivery_windows, "publish_file", publish_file)
+    config, schedule = _delivery_fixture(folder, payload)
+    client = _delivery_client(payload, hashlib.sha256(payload).hexdigest())
+
+    asyncio.run(local_folder_helper._process_local_deliveries(client, config, schedule))
+    assert (folder / "result.csv").read_bytes() == payload
+    assert client.stream_calls == 1
+    assert client.acknowledgements == 1
+    assert not list(config_path.parent.glob(".delivery-*.tmp"))
+
+    asyncio.run(local_folder_helper._process_local_deliveries(client, config, schedule))
+    assert client.stream_calls == 1
+    assert client.acknowledgements == 2
+
+
+def test_helper_local_delivery_rejects_checksum_mismatch_and_conflicting_file(tmp_path, monkeypatch):
+    payload = b"name,value\nAlice,1\n"
+    folder = tmp_path / "destination"
+    folder.mkdir()
+    config_path = tmp_path / "helper" / "settings.json"
+    monkeypatch.setattr(local_folder_helper, "_CONFIG_PATH", config_path)
+    monkeypatch.setattr(
+        local_folder_helper, "_validated_folder",
+        lambda path, identity: (Path(path), identity),
+    )
+    monkeypatch.setattr(local_folder_helper, "_headers", lambda _config: {})
+    config, schedule = _delivery_fixture(folder, payload)
+
+    with pytest.raises(RuntimeError, match="checksum did not match"):
+        asyncio.run(local_folder_helper._process_local_deliveries(
+            _delivery_client(payload, "0" * 64), config, schedule,
+        ))
+    assert not (folder / "result.csv").exists()
+    assert not list(config_path.parent.glob(".delivery-*.tmp"))
+
+    (folder / "result.csv").write_bytes(b"existing file")
+    client = _delivery_client(payload, hashlib.sha256(payload).hexdigest())
+    with pytest.raises(RuntimeError, match="already exists with different contents"):
+        asyncio.run(local_folder_helper._process_local_deliveries(client, config, schedule))
+    assert client.acknowledgements == 0
+    assert (folder / "result.csv").read_bytes() == b"existing file"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="The local helper only scans Windows paths")
@@ -147,6 +257,80 @@ def test_sqlite_change_is_snapshotted_and_queued_for_its_schedule(tmp_path, monk
     )
     assert queued[0][2]["input_paths"] == {"0": "/account/uploads/monitored_report.csv"}
     assert queued[0][2]["input_names"] == ["monitored_report.csv"]
+    assert work_key in config["seen"]
+    assert work_key not in config["pending"]
+    assert work_key not in config["stability"]
+
+
+def test_exact_file_change_is_stabilized_uploaded_and_queued(tmp_path, monkeypatch):
+    source = tmp_path / "monthly.csv"
+    second_source = tmp_path / "prices.json"
+    source.write_bytes(b"month,total\nJan,1\n")
+    second_source.write_text('{"price": 1}', encoding="utf-8")
+    identity = {"device": str(source.stat().st_dev), "file_id": str(source.stat().st_ino)}
+    second_identity = {
+        "device": str(second_source.stat().st_dev), "file_id": str(second_source.stat().st_ino),
+    }
+    schedule_id = f"workflowauto_{'c' * 32}"
+    work_key = f"{schedule_id}:files"
+    config = {
+        "device_id": "test-device", "api_url": "https://falconbroom.example",
+        "files": [{
+            "id": "d" * 32, "name": source.name, "path": str(source), "identity": identity,
+        }, {
+            "id": "e" * 32, "name": second_source.name, "path": str(second_source),
+            "identity": second_identity,
+        }],
+        "seen": {}, "stability": {}, "pending": {},
+    }
+    schedule = {
+        "id": schedule_id, "state": "active", "large_csv_inputs": False,
+        "sources": [
+            {"input_index": 0, "kind": "file", "file_id": "d" * 32},
+            {"input_index": 1, "kind": "file", "file_id": "e" * 32},
+        ],
+    }
+    uploaded = []
+    queued = []
+
+    async def upload_snapshot(client, current_config, path, **kwargs):
+        uploaded.append((path.name, kwargs))
+        return f"/account/uploads/{path.name}"
+
+    class Response:
+        status_code = 200
+        is_success = True
+
+    class Client:
+        async def post(self, url, *, headers, json):
+            queued.append((url, json))
+            return Response()
+
+    paths = {str(source): (source, identity), str(second_source): (second_source, second_identity)}
+    monkeypatch.setattr(local_folder_helper, "_validated_file", lambda path, expected: paths[path])
+    monkeypatch.setattr(
+        local_folder_helper, "_file_identity",
+        lambda path: identity if path == source else second_identity,
+    )
+    monkeypatch.setattr(local_folder_helper, "_headers", lambda current_config: {"Authorization": "Bearer test"})
+    monkeypatch.setattr(local_folder_helper, "_upload_snapshot", upload_snapshot)
+    monkeypatch.setattr(local_folder_helper, "_write_config", lambda current_config: None)
+
+    client = Client()
+    asyncio.run(local_folder_helper._process_file_schedule(client, config, schedule))
+    assert not uploaded
+    config["stability"][work_key]["first_seen"] = 0
+    asyncio.run(local_folder_helper._process_file_schedule(client, config, schedule))
+
+    assert uploaded == [
+        ("monthly.csv", {"allow_large_csv": False, "expected_hash": None}),
+        ("prices.json", {"allow_large_csv": False, "expected_hash": None}),
+    ]
+    assert queued[0][0].endswith(f"/schedules/{schedule_id}/snapshots")
+    assert queued[0][1]["input_paths"] == {
+        "0": "/account/uploads/monthly.csv", "1": "/account/uploads/prices.json",
+    }
+    assert queued[0][1]["input_names"] == ["monthly.csv", "prices.json"]
     assert work_key in config["seen"]
     assert work_key not in config["pending"]
     assert work_key not in config["stability"]

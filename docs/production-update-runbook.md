@@ -1,6 +1,6 @@
 # FalconBroom Production Update Runbook
 
-**Last updated:** 2026-12-31 · **PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf)
+**Last updated:** 2027-01-01 · **PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf)
 
 This runbook describes how to release changes to FalconBroom's browser app,
 API, persistent worker, and optional Windows local-folder helper. A push to the
@@ -55,9 +55,12 @@ never use Docker volume/image cleanup as part of a release.
   separate manual GitHub Actions workflow described below.
 - **Optional Windows local-folder helper:** not needed for ordinary browser
   uploads, schedules using vault files, Save as, encrypted ZIP downloads, or
-  browser notifications. Its installed executable is not updated by a Git
-  push, Vercel, or the API/worker deployment. Build and distribute a new helper
-  only when helper code changes or you otherwise need to update the executable.
+  browser notifications while the page is open. It is required for monitoring
+  changing local folders/files, local SQLite inputs, and unattended scheduled
+  delivery to local folders. Its installed executable is not updated by a Git
+  push, Vercel, or the API/worker deployment. Changes to helper monitoring or
+  delivery require publishing and installing a matching helper release; older
+  helper installations do not have the new behavior.
 - **Droplet volume and encryption key:** not replaced by a code deployment.
   Keep the volume mounted and preserve the exact `DATA_ENC_KEY`.
 
@@ -80,7 +83,9 @@ installing the helper.
 2. Wait for the relevant GitHub Actions checks to pass. The repository CI
    workflow runs backend tests on Python 3.11 and 3.12. The Windows sidecar
    check is separate. Run the frontend tests and browser build locally when
-   frontend code changes:
+   frontend code changes. For browser/account-backup/helper changes, also run
+   the automated and manual cases in
+   [`browser-testing.md`](./browser-testing.md):
 
    ```bash
    node --test frontend/tests/*.test.mjs
@@ -143,7 +148,13 @@ practical.
 6. If the release changes helper integration, test the helper UI and API
    pairing/upload/queue flow with a synthetic account and file. A regular
    frontend/API release does not require installing or releasing a new helper
-   when the helper executable itself is unchanged.
+   when the helper executable itself is unchanged. Exact-file monitoring does
+   require a helper build that implements file registration and monitoring.
+7. For an account-backup change, sign in with a synthetic account, export a
+   passphrase-protected `.fbaccountbackup`, verify a wrong passphrase is
+   rejected, delete a synthetic vault file, and restore it into the same
+   account. Confirm a different account cannot restore the archive and that
+   existing files are left unchanged.
 
 The main website's Vercel project is separate from the browser-app project.
 Its `/app` rewrite usually needs no change for an ordinary browser-app code

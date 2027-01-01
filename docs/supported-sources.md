@@ -14,22 +14,30 @@ These notes describe source-tree functionality; integrations may require configu
   between Source, Joins and reusable Workflows; see the
   [desktop user guide](desktop-user-guide.md).
 - Reusable workflow manual inputs include CSV, TSV, flat JSON, supported
-  Parquet and supported XLSX. Automatic schedules can use an uploaded input,
-  an exact local file, a local folder or an ordinary SQLite table. Folder
-  scans ignore subfolders. SQLite reads a bounded CSV snapshot; its table
-  ordering is unspecified and it may use a SQLite shared-memory file.
-- The desktop's optional large CSV/TSV mode is restricted to automatic
-  schedules with one local file or folder and a limited set of steps. Its input,
-  output and worker-memory budgets adapt to available device resources; row,
-  column, cell and CSV field-size safeguards remain. It does not raise general
-  Source, Joins, SQLite snapshot or manual-workflow limits. See
+  Parquet and supported XLSX. Desktop automatic schedules can use uploaded
+  inputs, exact local files, folders or SQLite tables. The browser can use
+  uploaded vault inputs; its optional Windows helper can monitor folders,
+  multiple explicitly registered exact files, or selected SQLite tables.
+  Helper folder scans ignore subfolders. SQLite reads a bounded CSV snapshot;
+  its table ordering is unspecified and it may use a SQLite shared-memory file.
+- Desktop large CSV/TSV mode is limited to automatic schedules with one local
+  file or folder and a restricted set of steps. Input, output and worker-memory
+  budgets adapt to device resources; row, column, cell and CSV field-size
+  safeguards remain. It does not raise general Source, Joins, SQLite snapshot
+  or manual-workflow limits. See
   [large scheduled inputs](workflow-testing.md#large-scheduled-csv-or-tsv-inputs).
-- In the browser, standard workflow uploads are stored in the account vault.
-  The optional Windows helper can read selected SQLite tables locally and
-  upload CSV snapshots for schedules; the database itself stays on the
-  computer. Large browser/helper CSV/TSV schedule inputs are streamed and
-  processed by the cloud worker. Their byte budgets depend on current server
-  resources; row, column, cell and workflow restrictions still apply.
+- Browser large CSV/TSV mode also accepts one input and a restricted set of
+  workflow steps, but streams input and output through the cloud API/worker.
+  Its byte budgets depend on current server memory, commit and vault storage;
+  row, column, cell and execution-time safeguards still apply. A capacity check
+  is not a resource reservation.
+- Browser standard uploads are stored in the account vault. Helper-selected
+  SQLite databases remain on the computer, but selected table snapshots are
+  uploaded for cloud processing. Helper-mediated scheduled output delivery
+  downloads completed outputs to a registered local folder; it does not make
+  cloud processing local. See the [browser guide](browser-user-guide.md), the
+  [helper guide](local-folder-helper.md), and the
+  [browser test guide](browser-testing.md).
 
 ## Google Drive authenticated fetches
 

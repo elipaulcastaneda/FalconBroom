@@ -85,7 +85,7 @@ def test_local_helper_pairing_upload_and_snapshot_queue_are_account_scoped(tmp_p
     )
     assert invalid_name.status_code == 400
     with monkeypatch.context() as patch:
-        patch.setattr(fb.workflow_large_inputs, "MAX_INPUT_BYTES", 8)
+        patch.setattr(fb.workflow_large_inputs, "max_upload_size", lambda paths: 8)
         oversized = client.post(
             "/desktop/local-folder-helper/upload-large-input",
             headers={**helper_headers, "X-FalconBroom-Filename": "too-large.csv"},
@@ -189,6 +189,132 @@ def test_local_helper_pairing_upload_and_snapshot_queue_are_account_scoped(tmp_p
     assert listed.status_code == 200
     listed_schedules = {item["id"]: item for item in listed.json()["schedules"]}
     assert listed_schedules[schedule_id]["queued"] == 1
+
+    file_id = "c" * 32
+    registered_files = client.put(
+        "/desktop/local-folder-helper/files", headers=helper_headers,
+        json={"files": [{"id": file_id, "name": "monthly.csv"}]},
+    )
+    assert registered_files.status_code == 200, registered_files.text
+    exact_file_input = fb.ReusableWorkflowAutomaticInputSpec.model_validate({
+        "kind": "helper_file", "path": source_path, "sample_path": source_path,
+        "helper_device_id": device["device_id"], "helper_file_id": file_id,
+    })
+    assert exact_file_input.helper_file_id == file_id
+    exact_sample_path = Path("data/uploads/exact-file-sample.csv")
+    desktop_vault.write_encrypted_bytes(exact_sample_path, b"name,value\nAlice,1\n")
+    fb._write_file_owner(exact_sample_path, {"id": "account-a"})
+    exact_sample_metadata = exact_sample_path.with_suffix(".json")
+    fb._write_record(exact_sample_metadata, {
+        "source_kind": "csv", "source_path": str(exact_sample_path),
+        "normalized_path": str(exact_sample_path), "path": str(exact_sample_path),
+    })
+    fb._write_file_owner(exact_sample_metadata, {"id": "account-a"})
+    exact_workflow_response = client.post(
+        "/desktop/reusable-workflows", headers=headers_a,
+        json={"name": "Exact monitored file", "source_path": str(exact_sample_path), "steps": []},
+    )
+    assert exact_workflow_response.status_code == 200, exact_workflow_response.text
+    exact_workflow_id = exact_workflow_response.json()["workflow"]["id"]
+    exact_approval = client.post(
+        f"/desktop/reusable-workflows/{exact_workflow_id}/approve", headers=headers_a,
+        json={"confirm": True},
+    )
+    assert exact_approval.status_code == 200, exact_approval.text
+    delivery_folder_id = "f" * 32
+    registered_delivery_folder = client.put(
+        "/desktop/local-folder-helper/delivery-folders", headers=helper_headers,
+        json={"folders": [{"id": delivery_folder_id, "name": "Processed"}]},
+    )
+    assert registered_delivery_folder.status_code == 200, registered_delivery_folder.text
+    exact_schedule = client.post(
+        "/desktop/reusable-workflows/automatic-schedules", headers=headers_a,
+        json={
+            "workflow_id": exact_workflow_id,
+            "inputs": [{
+                "kind": "helper_file", "path": str(exact_sample_path),
+                "sample_path": str(exact_sample_path), "helper_device_id": device["device_id"],
+                "helper_file_id": file_id,
+            }],
+            "first_due": "2099-01-01T00:00:00+00:00",
+            "interval_days": 1, "confirm": True,
+            "helper_delivery_device_id": device["device_id"],
+            "helper_delivery_folder_id": delivery_folder_id,
+        },
+    )
+    assert exact_schedule.status_code == 200, exact_schedule.text
+    exact_schedule_id = exact_schedule.json()["schedule"]["id"]
+    assert exact_schedule.json()["schedule"]["local_helper"]["sources"][0]["kind"] == "file"
+    assert exact_schedule.json()["schedule"]["local_helper"]["delivery_folder"]["id"] == delivery_folder_id
+
+    exact_schedule_record = fb._read_record(fb.RECIPES_DIR / f"{exact_schedule_id}.json")
+    delivery_name = "workflowrun_" + "1" * 32
+    fb._queue_local_helper_delivery(
+        exact_schedule_record, {"id": "account-a"}, "completed.csv",
+        data=b"month,total\nJan,1\n", run_id=delivery_name,
+    )
+    fb._write_record(fb.RECIPES_DIR / f"{exact_schedule_id}.json", exact_schedule_record)
+    deliveries = client.get(
+        "/desktop/local-folder-helper/schedules", headers=helper_headers,
+    ).json()["schedules"]
+    listed_delivery_schedule = next(item for item in deliveries if item["id"] == exact_schedule_id)
+    assert listed_delivery_schedule["deliveries"][0]["filename"] == "completed.csv"
+    queued_delivery = exact_schedule_record["helper_delivery_queue"][0]
+    fetched_delivery = client.get(
+        f"/desktop/local-folder-helper/schedules/{exact_schedule_id}/deliveries/{queued_delivery['id']}",
+        headers=helper_headers,
+    )
+    assert fetched_delivery.status_code == 200, fetched_delivery.text
+    assert fetched_delivery.content == b"month,total\nJan,1\n"
+    assert fetched_delivery.headers["x-falconbroom-sha256"] == queued_delivery["sha256"]
+    acknowledged = client.post(
+        f"/desktop/local-folder-helper/schedules/{exact_schedule_id}/deliveries/{queued_delivery['id']}/ack",
+        headers=helper_headers,
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    assert fb._read_record(fb.RECIPES_DIR / f"{exact_schedule_id}.json")["helper_delivery_queue"] == []
+    assert not desktop_vault.exists(Path(queued_delivery["path"]))
+
+    file_schedule_id = f"workflowauto_{'d' * 32}"
+    file_schedule = {
+        "id": file_schedule_id,
+        "type": "reusable_workflow_automatic_schedule",
+        "owner": {"user_id": "account-a"},
+        "workflow_id": f"workflow_{'e' * 32}",
+        "workflow_name": "Exact file example",
+        "workflow_version": 1,
+        "inputs": [{"kind": "vault", "path": source_path, "sheet_name": None}],
+        "local_helper": {
+            "device_id": device["device_id"],
+            "sources": [{"input_index": 0, "kind": "file", "file_id": file_id, "name": "monthly.csv"}],
+        },
+        "helper_queue": [],
+        "helper_ledger": {},
+        "state": "active",
+        "next_due": "2099-01-01T00:00:00+00:00",
+    }
+    fb._write_record(fb.RECIPES_DIR / f"{file_schedule_id}.json", file_schedule)
+    file_snapshot = {
+        "key": "file", "fingerprint": "f" * 64,
+        "input_paths": {"0": source_path}, "input_names": ["monthly.csv"],
+    }
+    queued_file = client.post(
+        f"/desktop/local-folder-helper/schedules/{file_schedule_id}/snapshots",
+        headers=helper_headers, json=file_snapshot,
+    )
+    assert queued_file.status_code == 200, queued_file.text
+    removed_file = client.delete(
+        f"/desktop/local-folder-helper/files/{file_id}", headers=helper_headers,
+    )
+    assert removed_file.status_code == 200, removed_file.text
+    assert file_schedule_id in removed_file.json()["paused_schedules"]
+    assert exact_schedule_id in removed_file.json()["paused_schedules"]
+    paused_file_schedule = fb._read_record(fb.RECIPES_DIR / f"{file_schedule_id}.json")
+    assert paused_file_schedule["state"] == "paused"
+    paused_created_schedule = fb._read_record(fb.RECIPES_DIR / f"{exact_schedule_id}.json")
+    assert paused_created_schedule["state"] == "paused"
+    assert len(paused_file_schedule["helper_queue"]) == 1
+
     removed = client.delete(
         f"/desktop/local-folder-helper/folders/{folder_id}", headers=helper_headers,
     )

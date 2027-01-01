@@ -42,6 +42,11 @@ Regenerate the checksum whenever the installer is rebuilt.
 These commands have not been verified as a complete installer build on every
 machine. Test installation, account isolation, vault recovery, workflows,
 notifications and uninstall on a clean Windows system before distribution.
+For browser builds and browser/helper parity checks, follow the
+[browser testing guide](browser-testing.md) and test with a separate
+non-production account. The Windows local-folder helper is packaged and
+released separately from the desktop installer; helper changes require testing
+and a matching helper release.
 Review the [release checklist](../RELEASE_CHECKLIST.md) and
 [security notes](security.md). A checksum does not authenticate the publisher;
 the release workflow described here does not configure installer code signing.

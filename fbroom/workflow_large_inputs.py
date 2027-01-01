@@ -463,7 +463,7 @@ def _run_linux_worker(data, options):
 
 
 def validate_workflow(workflow, inputs):
-    if (len(inputs) != 1 or inputs[0]["kind"] not in {"local", "folder", "vault", "helper_folder"}
+    if (len(inputs) != 1 or inputs[0]["kind"] not in {"local", "folder", "vault", "helper_folder", "helper_file"}
             or workflow.get("join_template") or workflow.get("additional_join_templates")
             or workflow.get("branch_graph") or workflow.get("quality_rules")
             or workflow.get("sheet_steps") or workflow.get("sheet_quality_rules")

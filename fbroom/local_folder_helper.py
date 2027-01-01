@@ -1,4 +1,4 @@
-"""Windows loopback helper that snapshots approved folders into the cloud vault."""
+"""Windows loopback helper that snapshots approved local inputs into the cloud vault."""
 
 import asyncio
 import hashlib
@@ -34,7 +34,7 @@ SERVICE_NAME = "FalconBroom Local Folder Helper"
 POLL_SECONDS = 15
 SETTLE_SECONDS = 60
 MAX_FILES = 1000
-INPUT_SUFFIXES = {".csv", ".tsv", ".xlsx"}
+INPUT_SUFFIXES = {".csv", ".tsv", ".json", ".parquet", ".xlsx"}
 SQLITE_SUFFIXES = workflow_sqlite.SQLITE_SUFFIXES
 ALLOWED_ORIGINS = {
     value.strip().rstrip("/")
@@ -67,13 +67,18 @@ def _read_config() -> dict:
         try:
             value = json.loads(_CONFIG_PATH.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return {"folders": [], "sqlite_databases": [], "stability": {}, "seen": {}, "pending": {}}
+            return {
+                "files": [], "folders": [], "sqlite_databases": [],
+                "delivery_folders": [], "stability": {}, "seen": {}, "pending": {},
+            }
         except (OSError, ValueError) as error:
             raise RuntimeError("Local helper settings are unavailable or invalid") from error
         if not isinstance(value, dict):
             raise RuntimeError("Local helper settings are invalid")
         value.setdefault("folders", [])
+        value.setdefault("files", [])
         value.setdefault("sqlite_databases", [])
+        value.setdefault("delivery_folders", [])
         value.setdefault("stability", {})
         value.setdefault("seen", {})
         value.setdefault("pending", {})
@@ -116,7 +121,7 @@ def _headers(config: dict) -> dict[str, str]:
     return {"Authorization": f"Bearer {_credential(config['device_id'])}"}
 
 
-def _choose_folder() -> str | None:
+def _choose_folder(title: str = "Choose a folder FalconBroom may monitor") -> str | None:
     import tkinter
     from tkinter import filedialog
 
@@ -124,7 +129,24 @@ def _choose_folder() -> str | None:
     root.withdraw()
     root.attributes("-topmost", True)
     try:
-        selected = filedialog.askdirectory(parent=root, title="Choose a folder FalconBroom may monitor")
+        selected = filedialog.askdirectory(parent=root, title=title)
+        return selected or None
+    finally:
+        root.destroy()
+
+
+def _choose_input_file() -> str | None:
+    import tkinter
+    from tkinter import filedialog
+
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        selected = filedialog.askopenfilename(
+            parent=root, title="Choose a local input FalconBroom may monitor",
+            filetypes=[("Workflow inputs", "*.csv *.tsv *.json *.parquet *.xlsx")],
+        )
         return selected or None
     finally:
         root.destroy()
@@ -138,6 +160,25 @@ def _validated_folder(path_value: str, expected_identity: dict | None = None) ->
         raise ValueError(str(error)) from error
     if expected_identity is not None and identity != expected_identity:
         raise ValueError("The monitored folder changed identity; remove and add it again.")
+    return path, identity
+
+
+def _file_identity(path: Path) -> dict[str, str]:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except OSError as error:
+        raise ValueError("The selected local file is unavailable") from error
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("Redirected local files are not supported")
+    return {"device": str(info.st_dev), "file_id": str(info.st_ino)}
+
+
+def _validated_file(path_value: str, expected_identity: dict | None = None) -> tuple[Path, dict[str, str]]:
+    path = local_path(path_value, directory=False, suffixes=INPUT_SUFFIXES)
+    identity = _file_identity(path)
+    if expected_identity is not None and identity != expected_identity:
+        raise ValueError("The monitored file changed identity; remove and add it again.")
     return path, identity
 
 
@@ -263,6 +304,7 @@ def status():
         "running": True, "paired": paired, "device_id": config.get("device_id") if paired else None,
         "pairing_code": _PAIR_CODE if not paired and time.time() < _PAIR_EXPIRES else None,
         "pairing_expires_at": datetime.fromtimestamp(_PAIR_EXPIRES, timezone.utc).isoformat(),
+        "files": [{"id": item["id"], "name": item["name"]} for item in config["files"]],
         "folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]],
         "sqlite_databases": [
             {"id": item["id"], "name": item["name"]} for item in config["sqlite_databases"]
@@ -337,6 +379,14 @@ def folders():
     return {"folders": [{"id": item["id"], "name": item["name"]} for item in config["folders"]]}
 
 
+@app.get("/v1/files")
+def files():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding files.")
+    return {"files": [{"id": item["id"], "name": item["name"]} for item in config["files"]]}
+
+
 @app.get("/v1/sqlite-databases")
 def sqlite_databases():
     config = _read_config()
@@ -346,6 +396,17 @@ def sqlite_databases():
         "databases": [
             {"id": item["id"], "name": item["name"]} for item in config["sqlite_databases"]
         ]
+    }
+
+
+@app.get("/v1/delivery-folders")
+def delivery_folders():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding delivery folders.")
+    return {
+        "folders": [{"id": item["id"], "name": item["name"]}
+                    for item in config["delivery_folders"]]
     }
 
 
@@ -361,8 +422,10 @@ def unpair():
     config.pop("device_id", None)
     config.pop("api_url", None)
     config.pop("account_id", None)
+    config["files"] = []
     config["folders"] = []
     config["sqlite_databases"] = []
+    config["delivery_folders"] = []
     config["stability"] = {}
     config["pending"] = {}
     config["seen"] = {}
@@ -389,6 +452,52 @@ async def add_folder():
     _write_config(config)
     await _register_folders(config)
     return {"folder": {"id": folder_id, "name": folder.name}}
+
+
+@app.post("/v1/delivery-folders")
+async def add_delivery_folder():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding delivery folders.")
+    selected = await asyncio.to_thread(
+        _choose_folder, "Choose a folder FalconBroom may use for scheduled outputs",
+    )
+    if not selected:
+        return {"cancelled": True}
+    try:
+        folder, identity = _validated_folder(selected)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    folder_id = uuid4().hex
+    config["delivery_folders"].append({
+        "id": folder_id, "name": folder.name, "path": str(folder), "identity": identity,
+    })
+    _write_config(config)
+    await _register_delivery_folders(config)
+    return {"folder": {"id": folder_id, "name": folder.name}}
+
+
+@app.post("/v1/files")
+async def add_file():
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before adding files.")
+    selected = await asyncio.to_thread(_choose_input_file)
+    if not selected:
+        return {"cancelled": True}
+    try:
+        file, identity = _validated_file(selected)
+        if file.stat().st_size > MAX_BYTES:
+            raise ValueError("Large CSV/TSV files must use a large-input schedule.")
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    file_id = uuid4().hex
+    config["files"].append({
+        "id": file_id, "name": file.name, "path": str(file), "identity": identity,
+    })
+    _write_config(config)
+    await _register_files(config)
+    return {"file": {"id": file_id, "name": file.name}}
 
 
 @app.post("/v1/sqlite-databases")
@@ -551,6 +660,47 @@ async def remove_folder(folder_id: str):
     return {"removed": True, "paused_schedules": sorted(paused)}
 
 
+@app.delete("/v1/files/{file_id}")
+async def remove_file(file_id: str):
+    config = _read_config()
+    if not re.fullmatch(r"[0-9a-f]{32}", file_id):
+        raise HTTPException(status_code=404, detail="Monitored file not found")
+    if not any(item["id"] == file_id for item in config["files"]):
+        raise HTTPException(status_code=404, detail="Monitored file not found")
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before removing files.")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.delete(
+                f"{config['api_url']}/desktop/local-folder-helper/files/{file_id}",
+                headers=_headers(config),
+            )
+    except httpx.HTTPError as error:
+        raise HTTPException(status_code=502, detail="Could not reach the FalconBroom account service") from error
+    if not response.is_success:
+        try:
+            detail = response.json().get("detail", "Could not remove this monitored file")
+        except ValueError:
+            detail = "Could not remove this monitored file"
+        raise HTTPException(status_code=response.status_code, detail=detail)
+    paused = set(response.json().get("paused_schedules", []))
+    config["files"] = [item for item in config["files"] if item["id"] != file_id]
+    config["stability"] = {
+        key: value for key, value in config["stability"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["seen"] = {
+        key: value for key, value in config["seen"].items()
+        if not any(key.startswith(f"{schedule_id}:") for schedule_id in paused)
+    }
+    config["pending"] = {
+        key: value for key, value in config["pending"].items()
+        if value.get("schedule_id") not in paused
+    }
+    _write_config(config)
+    return {"removed": True, "paused_schedules": sorted(paused)}
+
+
 async def _register_folders(config: dict) -> None:
     async with httpx.AsyncClient(timeout=15) as client:
         response = await client.put(
@@ -560,6 +710,29 @@ async def _register_folders(config: dict) -> None:
         )
     if not response.is_success:
         raise RuntimeError("Could not register monitored folders with the account service")
+
+
+async def _register_files(config: dict) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.put(
+            f"{config['api_url']}/desktop/local-folder-helper/files",
+            headers=_headers(config),
+            json={"files": [{"id": item["id"], "name": item["name"]} for item in config["files"]]},
+        )
+    if not response.is_success:
+        raise RuntimeError("Could not register monitored files with the account service")
+
+
+async def _register_delivery_folders(config: dict) -> None:
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.put(
+            f"{config['api_url']}/desktop/local-folder-helper/delivery-folders",
+            headers=_headers(config),
+            json={"folders": [{"id": item["id"], "name": item["name"]}
+                              for item in config["delivery_folders"]]},
+        )
+    if not response.is_success:
+        raise RuntimeError("Could not register delivery folders with the account service")
 
 
 async def _register_sqlite_databases(config: dict) -> None:
@@ -596,6 +769,30 @@ async def _upload_snapshot_data(
             detail = ""
         raise RuntimeError(detail or "Could not upload a monitored input")
     result = response.json()
+    return result["path"]
+
+
+@app.delete("/v1/delivery-folders/{folder_id}")
+async def remove_delivery_folder(folder_id: str):
+    if not re.fullmatch(r"[0-9a-f]{32}", folder_id):
+        raise HTTPException(status_code=404, detail="Delivery folder not found")
+    config = _read_config()
+    if not config.get("device_id"):
+        raise HTTPException(status_code=401, detail="Pair this helper before removing delivery folders.")
+    if not any(item["id"] == folder_id for item in config["delivery_folders"]):
+        raise HTTPException(status_code=404, detail="Delivery folder not found")
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.delete(
+            f"{config['api_url']}/desktop/local-folder-helper/delivery-folders/{folder_id}",
+            headers=_headers(config),
+        )
+    if not response.is_success:
+        raise HTTPException(status_code=response.status_code, detail="Could not remove the delivery folder from the account service")
+    result = response.json()
+    config["delivery_folders"] = [
+        item for item in config["delivery_folders"] if item["id"] != folder_id
+    ]
+    _write_config(config)
     return result["path"]
 
 
@@ -732,6 +929,105 @@ async def _process_sqlite_schedule(client: httpx.AsyncClient, config: dict, sche
     _write_config(config)
 
 
+async def _process_file_schedule(client: httpx.AsyncClient, config: dict, schedule: dict) -> None:
+    schedule_id = schedule["id"]
+    sources = sorted(schedule["sources"], key=lambda item: int(item["input_index"]))
+    files = {item["id"]: item for item in config["files"]}
+    selected = []
+    for source in sources:
+        file_record = files.get(source.get("file_id"))
+        if not file_record:
+            raise RuntimeError("A scheduled local file is no longer configured in this helper")
+        path, identity = _validated_file(file_record["path"], file_record["identity"])
+        selected.append((int(source["input_index"]), source, path, identity))
+    large_csv = schedule.get("large_csv_inputs") is True
+    if large_csv and (
+        len(selected) != 1 or selected[0][2].suffix.lower() not in {".csv", ".tsv"}
+    ):
+        raise RuntimeError("Large local-file schedules support one CSV or TSV input only")
+    work_key = f"{schedule_id}:files"
+
+    for pending_key, pending in list(config["pending"].items()):
+        if pending.get("schedule_id") == schedule_id:
+            await _submit_pending(client, config, pending_key, pending)
+            return
+
+    before_stats = []
+    for index, source, path, identity in selected:
+        before = path.stat(follow_symlinks=False)
+        if not large_csv and before.st_size > MAX_BYTES:
+            raise RuntimeError(f"{path.name} exceeds the 20 MiB local-helper limit")
+        before_stats.append((index, source, path, identity, before))
+    stat_fingerprint = hashlib.sha256("\0".join(
+        f"{index}:{identity['device']}:{identity['file_id']}:{before.st_size}:{before.st_mtime_ns}"
+        for index, _, _, identity, before in before_stats
+    ).encode("ascii")).hexdigest()
+    previous = config["seen"].get(work_key)
+    if isinstance(previous, dict) and previous.get("stat_fingerprint") == stat_fingerprint:
+        return
+    stability = config.get("stability", {}).get(work_key)
+    now = time.time()
+    if not stability or stability.get("stat_fingerprint") != stat_fingerprint:
+        config.setdefault("stability", {})[work_key] = {
+            "stat_fingerprint": stat_fingerprint, "first_seen": now,
+        }
+        _write_config(config)
+        return
+    if now - stability["first_seen"] < SETTLE_SECONDS:
+        return
+
+    content_hashes = []
+    for _, _, path, identity, before in before_stats:
+        if large_csv:
+            content_hash = _large_file_fingerprint(path, path.name)
+        else:
+            content = read_local_input(str(path))
+            content_hash = hashlib.sha256(
+                path.name.casefold().encode("utf-8") + b"\0" + content
+            ).hexdigest()
+        after_hash = path.stat(follow_symlinks=False)
+        if (identity != _file_identity(path)
+                or (before.st_size, before.st_mtime_ns) != (after_hash.st_size, after_hash.st_mtime_ns)):
+            config["stability"].pop(work_key, None)
+            _write_config(config)
+            return
+        content_hashes.append(content_hash)
+    content_hash = hashlib.sha256("\0".join(
+        f"{index}:{value}" for (index, _, _, _, _), value in zip(before_stats, content_hashes)
+    ).encode("ascii")).hexdigest()
+    if isinstance(previous, dict) and previous.get("content_fingerprint") == content_hash:
+        config["seen"][work_key] = {
+            "content_fingerprint": content_hash, "stat_fingerprint": stat_fingerprint,
+        }
+        config["stability"].pop(work_key, None)
+        _write_config(config)
+        return
+
+    input_paths = {}
+    input_names = []
+    for index, _, path, identity, before in before_stats:
+        uploaded = await _upload_snapshot(
+            client, config, path, allow_large_csv=large_csv,
+            expected_hash=content_hashes[0] if large_csv else None,
+        )
+        after_upload = path.stat(follow_symlinks=False)
+        if (identity != _file_identity(path)
+                or (before.st_size, before.st_mtime_ns) != (after_upload.st_size, after_upload.st_mtime_ns)):
+            raise RuntimeError(f"{path.name} changed while it was being uploaded")
+        input_paths[str(index)] = uploaded
+        input_names.append(path.name)
+    pending = {
+        "schedule_id": schedule_id, "key": "files", "fingerprint": content_hash,
+        "stat_fingerprint": stat_fingerprint,
+        "input_paths": input_paths, "input_names": input_names,
+    }
+    config["pending"][work_key] = pending
+    _write_config(config)
+    await _submit_pending(client, config, work_key, pending)
+    config["stability"].pop(work_key, None)
+    _write_config(config)
+
+
 async def _submit_pending(client: httpx.AsyncClient, config: dict, key: str, pending: dict) -> bool:
     response = await client.post(
         f"{config['api_url']}/desktop/local-folder-helper/schedules/{pending['schedule_id']}/snapshots",
@@ -754,8 +1050,92 @@ async def _submit_pending(client: httpx.AsyncClient, config: dict, key: str, pen
     return True
 
 
+async def _process_local_deliveries(
+    client: httpx.AsyncClient, config: dict, schedule: dict,
+) -> None:
+    deliveries = schedule.get("deliveries", [])
+    if not deliveries:
+        return
+    destination = schedule.get("delivery_folder")
+    folders = {item["id"]: item for item in config["delivery_folders"]}
+    folder_record = folders.get((destination or {}).get("id"))
+    if not folder_record:
+        raise RuntimeError("A scheduled output folder is no longer configured in this helper")
+    folder, identity = _validated_folder(folder_record["path"], folder_record["identity"])
+    if Path(_CONFIG_PATH.parent).is_symlink():
+        raise RuntimeError("Helper temporary storage is redirected")
+    _CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    for delivery in deliveries:
+        delivery_id = delivery.get("id", "")
+        filename = delivery.get("filename", "")
+        expected_hash = delivery.get("sha256", "")
+        if (
+            not re.fullmatch(r"[0-9a-f]{32}", delivery_id)
+            or not isinstance(filename, str) or not filename or len(filename) > 255
+            or Path(filename).name != filename or any(char in filename for char in "\x00/\\:")
+            or not re.fullmatch(r"[0-9a-f]{64}", expected_hash)
+        ):
+            raise RuntimeError("The cloud service returned an invalid scheduled delivery")
+
+        destination_path = folder / filename
+        try:
+            existing = destination_path.lstat()
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if (not stat.S_ISREG(existing.st_mode)
+                    or getattr(existing, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise RuntimeError("A scheduled output destination exists but is not a regular file")
+            digest = hashlib.sha256()
+            with destination_path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != expected_hash:
+                raise RuntimeError(
+                    f"{filename} already exists with different contents; it was not overwritten"
+                )
+        else:
+            temporary = _CONFIG_PATH.parent / f".delivery-{uuid4().hex}.tmp"
+            try:
+                digest = hashlib.sha256()
+                url = (
+                    f"{config['api_url']}/desktop/local-folder-helper/schedules/"
+                    f"{schedule['id']}/deliveries/{delivery_id}"
+                )
+                async with client.stream("GET", url, headers=_headers(config)) as response:
+                    if not response.is_success:
+                        raise RuntimeError("Could not download a scheduled local delivery")
+                    response_hash = response.headers.get("X-FalconBroom-SHA256", "")
+                    if response_hash != expected_hash:
+                        raise RuntimeError("The scheduled delivery checksum did not match")
+                    with temporary.open("xb") as output:
+                        async for block in response.aiter_bytes(1024 * 1024):
+                            output.write(block)
+                            digest.update(block)
+                        output.flush()
+                        os.fsync(output.fileno())
+                if digest.hexdigest() != expected_hash:
+                    raise RuntimeError("The scheduled delivery failed its integrity check")
+                workflow_delivery_windows.publish_file(
+                    str(folder), filename, temporary, identity,
+                    f".falconbroom-{uuid4().hex}.tmp",
+                )
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        response = await client.post(
+            f"{config['api_url']}/desktop/local-folder-helper/schedules/"
+            f"{schedule['id']}/deliveries/{delivery_id}/ack",
+            headers=_headers(config),
+        )
+        if not response.is_success:
+            raise RuntimeError("The scheduled output was saved, but the account service did not acknowledge it")
+
+
 async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: dict) -> None:
     schedule_id = schedule["id"]
+    await _process_local_deliveries(client, config, schedule)
     if schedule.get("state") != "active":
         return
     sources = sorted(schedule.get("sources", []), key=lambda source: source["input_index"])
@@ -764,6 +1144,8 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
     source_kinds = {source.get("kind", "folder") for source in sources}
     if source_kinds == {"sqlite"}:
         return await _process_sqlite_schedule(client, config, schedule)
+    if source_kinds == {"file"}:
+        return await _process_file_schedule(client, config, schedule)
     if source_kinds != {"folder"}:
         raise RuntimeError("A local-helper schedule contains unsupported or mixed source types")
     large_csv = schedule.get("large_csv_inputs") is True
@@ -866,8 +1248,10 @@ async def _sync_once() -> None:
     config = _read_config()
     if not config.get("device_id"):
         return
+    await _register_files(config)
     await _register_folders(config)
     await _register_sqlite_databases(config)
+    await _register_delivery_folders(config)
     async with httpx.AsyncClient(timeout=30) as client:
         response = await client.get(
             f"{config['api_url']}/desktop/local-folder-helper/schedules",
