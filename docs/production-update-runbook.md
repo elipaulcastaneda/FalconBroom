@@ -1,17 +1,13 @@
 # FalconBroom Production Update Runbook
 
-**Last updated:** 2026-12-31
-**PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf)
+**Last updated:** 2026-12-31 · **PDF companion:** [production-update-runbook.pdf](./production-update-runbook.pdf)
 
-This runbook describes how to release changes to FalconBroom's browser app and
-API. A Git push does not update every part of production: Vercel may deploy the
-browser build automatically when its Git integration is configured, while the
-API on the DigitalOcean Droplet is built and replaced separately.
-If the optional Windows local-folder helper itself changes, publish and
-distribute its separate release artifact as described in
-[`local-folder-helper.md`](./local-folder-helper.md); updating the browser, API
-or worker does not update helper executables already installed on users'
-computers.
+This runbook describes how to release changes to FalconBroom's browser app,
+API, persistent worker, and optional Windows local-folder helper. A push to the
+configured Vercel production branch can deploy the browser app automatically.
+The API and worker on the DigitalOcean Droplet are built and replaced
+separately. The optional helper is a Windows executable distributed separately
+and is not updated by Vercel or by replacing the API or worker.
 
 ## Current deployment baseline
 
@@ -57,19 +53,25 @@ never use Docker volume/image cleanup as part of a release.
 - **Supabase Auth and database:** not changed by ordinary application
   deployment. Dashboard settings are manual; schema migrations use the
   separate manual GitHub Actions workflow described below.
+- **Optional Windows local-folder helper:** not needed for ordinary browser
+  uploads, schedules using vault files, Save as, encrypted ZIP downloads, or
+  browser notifications. Its installed executable is not updated by a Git
+  push, Vercel, or the API/worker deployment. Build and distribute a new helper
+  only when helper code changes or you otherwise need to update the executable.
 - **Droplet volume and encryption key:** not replaced by a code deployment.
   Keep the volume mounted and preserve the exact `DATA_ENC_KEY`.
-- **Optional Windows local-folder helper:** a separate executable distributed
-  through the GitHub Release workflow. It is not updated by Vercel or Docker
-  deployment. Rebuild/release and reinstall it on each computer only when
-  helper code changes; ordinary browser/API changes do not automatically
-  require a helper update.
 
 For changes requiring both frontend and backend, keep API changes backward
 compatible where possible. Deploy the API first when it remains compatible
 with the currently deployed frontend; deploy the frontend after the API is
 healthy. For a breaking API change, coordinate a maintenance window and
 deploy both as a planned release.
+
+The browser helper interface is delivered with the browser app; the local
+helper process is delivered separately. When a feature change requires both,
+deploy the compatible API and worker and the browser app first, then publish
+and install the matching helper build. Existing browser features do not require
+installing the helper.
 
 ## Before each release
 
@@ -138,6 +140,10 @@ practical.
    check sign-in and the affected feature.
 5. For workflow changes, open **Workflows** and confirm the
    `account-workflow` requests for checkpoints, drafts, and history succeed.
+6. If the release changes helper integration, test the helper UI and API
+   pairing/upload/queue flow with a synthetic account and file. A regular
+   frontend/API release does not require installing or releasing a new helper
+   when the helper executable itself is unchanged.
 
 The main website's Vercel project is separate from the browser-app project.
 Its `/app` rewrite usually needs no change for an ordinary browser-app code
@@ -281,18 +287,14 @@ volume and cloud-vault marker:
 docker ps --filter name=falconbroom-api
 docker logs --tail 150 falconbroom-api
 docker inspect falconbroom-api --format '{{range .Mounts}}{{println .Source "->" .Destination "rw=" .RW}}{{end}}'
-docker exec falconbroom-api sh -lc 'test -f /app/data/.vault/cloud-vault-v1 && echo cloud-vault-marker=present || echo cloud-vault-marker=absent'
-docker exec falconbroom-api sh -lc 'test -f /app/data/.vault/cloud-data-migration-v1 && echo cloud-data-migration=complete || echo cloud-data-migration=incomplete'
-curl -fsS https://<your-api-host>/ready
+docker exec falconbroom-api sh -lc \
+  'test -f /app/data/.vault/cloud-vault-v1 && echo cloud-vault-marker=present || echo cloud-vault-marker=absent'
+docker exec falconbroom-api sh -lc \
+  'test -f /app/data/.vault/cloud-data-migration-v1 && echo cloud-data-migration=complete || echo cloud-data-migration=incomplete'
+curl -fsS http://127.0.0.1:8080/ready
 ```
 
-The production API requires HTTPS, so a direct request to
-`http://127.0.0.1:8080/ready` returns HTTP 400 (`HTTPS required`) even when
-startup completed successfully. Check readiness through the public HTTPS API
-hostname; expect `{"ready":true}`. Keep each marker command on one shell line
-so its `echo` text is not split into a second command.
-
-Check the public HTTPS health endpoint as well:
+Check the public HTTPS health endpoint:
 
 ```bash
 curl -i https://<your-api-host>/health
@@ -310,17 +312,13 @@ Do not change `DATA_ENC_KEY`, delete the marker, or repeatedly restart.
 The persistent worker runs the same image and volume, has no published port,
 and needs the vault key but not the API's Supabase/JWT credentials. For the
 current production setup, create a root-only worker environment file containing
-only the existing, nonempty `DATA_ENC_KEY` without printing it:
+only the existing `DATA_ENC_KEY` without printing it:
 
 ```bash
-sudo sh -c 'set -e; umask 077; grep "^DATA_ENC_KEY=." /root/falconbroom-api.env > /root/falconbroom-worker.env'
+sudo sh -c "umask 077; grep '^DATA_ENC_KEY=' /root/falconbroom-api.env > /root/falconbroom-worker.env"
 sudo chmod 600 /root/falconbroom-worker.env
 sudo grep -q '^DATA_ENC_KEY=.' /root/falconbroom-worker.env && echo 'worker vault key is present'
 ```
-
-Keep the copy command on one line. If it reports an error, do not start the
-worker; the final check only proves that the file contains a nonempty value,
-not that a failed copy used the current API key.
 
 Start the worker only after `/ready` reports `{"ready":true}` and the cloud
 migration marker is present. Use the same image tag as the API:
@@ -354,18 +352,48 @@ worker images concurrently. Monitor memory on this 1 GB Droplet; the worker
 uses a conservative 15-second poll by default, but actual schedule execution
 can be resource-intensive.
 
-## Optional local-folder helper release
+## Optional Windows local-folder helper release
 
-The helper is a Windows executable, not a container. When helper source code
-changes, run the repository's **Release** GitHub Actions workflow. A tagged
-`v*` release publishes the Windows installer and helper assets as a prerelease;
-a manual workflow run provides an Actions artifact. Download the helper
-executable, installer script and checksum from the same run/release, verify the
-SHA-256 checksum, then follow
-[`local-folder-helper.md`](./local-folder-helper.md) to install or update it
-on each Windows computer. Rerunning the installer replaces the executable
-while preserving its separate settings and pairing. No server environment
-variable or Supabase schema change is needed for these browser/helper features.
+This is a separate, conditional release step. Skip it when the helper
+executable has not changed or when users do not need unattended monitoring of
+changing local folders. Browser uploads, vault-based schedules, downloads and
+in-session notifications do not depend on the helper.
+
+The repository's **Release** GitHub Actions workflow runs on a `v*` tag or
+manual `workflow_dispatch`. It builds both the Windows desktop installer and
+the optional local-folder helper; it is not triggered by an ordinary push.
+Choose the branch containing the intended helper code when manually dispatching
+the workflow. For a tag-triggered run, the tag must match the desktop version
+in `src-tauri/tauri.conf.json`.
+
+1. Confirm the browser app, API and worker versions that support the helper
+   protocol are deployed. The API and worker must use the same current image,
+   cloud-vault key and `/app/data` volume.
+2. In GitHub, open **Actions → Release** and run **Run workflow** on the
+   branch containing the helper changes, or create a matching `v*` tag to
+   produce a prerelease. Wait for the workflow to finish successfully.
+3. For a manual run, download `falconbroom-local-helper.exe`,
+   `install_local_folder_helper.ps1`, and `SHA256SUMS.txt` from the
+   `FalconBroom-windows` workflow artifact. For a tag run, download those
+   files from that run's GitHub prerelease assets. Keep the files from the
+   same workflow run together.
+4. Verify the executable against its SHA-256 entry before distributing it.
+   The helper is not code-signed by the workflow; a checksum verifies file
+   consistency, not publisher identity.
+5. Users who already installed the helper must download the new executable
+   and installer script, verify the checksum, and rerun the installer. The
+   installer replaces the per-user executable; helper settings and pairing
+   data are stored separately. Updates are not automatic, and each Windows
+   installation must be updated manually.
+6. Smoke-test pairing, folder selection/removal, changed-file snapshot
+   upload, queue execution and revocation with synthetic data. See
+   [`local-folder-helper.md`](./local-folder-helper.md) for the full user
+   procedure and limitations.
+
+Do not create a release solely to deploy browser or API code when the helper
+executable is unchanged. Conversely, an updated helper executable alone does
+not deploy browser UI, API routes, or worker behavior; those components must
+already be deployed from compatible code.
 
 ## Rollback and cleanup
 
