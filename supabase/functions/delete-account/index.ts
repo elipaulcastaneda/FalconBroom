@@ -23,7 +23,10 @@ Deno.serve(async (request: Request) => {
   const logError = (message: string) => console.error(message)
   const route = deletionRouter({
     config,
-    enableTestDeletion: Deno.env.get('FALCONBROOM_TEST_ACCOUNT_DELETION'),
+    enableAccountDeletion: Deno.env.get('FALCONBROOM_ACCOUNT_DELETION_ENABLED'),
+    expectedProjectUrl: Deno.env.get('FALCONBROOM_ACCOUNT_DELETION_PROJECT_URL'),
+    storageMode: Deno.env.get('FALCONBROOM_ACCOUNT_DELETION_STORAGE_MODE'),
+    storageBucket: Deno.env.get('FALCONBROOM_ACCOUNT_DELETION_STORAGE_BUCKET'),
     workerSecret: Deno.env.get('FALCONBROOM_DELETION_WORKER_SECRET'),
     createClient,
     logError,

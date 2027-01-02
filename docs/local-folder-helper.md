@@ -142,6 +142,16 @@ helper's status message in the schedule settings and its log at
   Revocation invalidates the device credential and pauses schedules using the
   helper. It does not delete uploaded inputs, outputs or history. Review
   queued items separately.
+- If account deletion is initiated while this helper is online, it checks for
+  a token-bound cleanup request during polling. On receipt, it clears the
+  FalconBroom pairing, stored device credential and helper settings, then
+acknowledges the request when possible. Requests expire after 30 days; the
+persistent cloud worker also purges expired requests if the helper never
+polls, even while account-deletion processing is disabled.
+  This best-effort cleanup does not delete source files, delivered outputs or
+  other files on the computer.
+  Offline helpers may not receive the request; do not treat this as proof of
+  remote erasure.
 - To uninstall, revoke the pairing in the browser first, then run the script
   with `-Uninstall`:
 

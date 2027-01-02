@@ -127,6 +127,16 @@ does not necessarily remove related workflow snapshots, outputs, history or
 copies saved elsewhere. Account backups are encrypted with a separate
 passphrase, but are local files and are not removed by FalconBroom.
 
+Current browser upload and workflow flows use the DigitalOcean-backed API
+vault. A separate managed Supabase Storage endpoint exists in the source but
+is opt-in and is not connected to these product flows. Automated account
+deletion is not enabled for customers in this beta; use the privacy-request
+contact instead. If a future release enables deletion, it still cannot erase
+downloaded backups/exports, offline desktop workspaces, files in selected
+local folders, or shared DigitalOcean volume snapshots. An online paired
+helper may clear its FalconBroom settings after receiving a cleanup request,
+but it does not delete local files.
+
 Read the [draft customer privacy notice](customer-privacy-notice-draft.md) and
 [browser deployment notes](browser-mvp-deployment.md) for data-handling,
 service and operational limitations. The privacy notice is still a draft, and

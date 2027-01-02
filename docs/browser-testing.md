@@ -2,6 +2,12 @@
 
 Use a dedicated Supabase test project/account and synthetic files. Do not run
 restore, schedule, delivery or deletion tests against a production account.
+For account-deletion tests, use the dedicated
+[pre-production release test plan](account-deletion-release-test-plan.md);
+it covers managed Storage, TOTP/WebAuthn step-up, helper cleanup and expiry,
+provider-neutral billing gates, restart recovery and retention. The billing
+cases exercise only the database contract; a processor adapter must be
+implemented and verified after a provider is selected.
 The browser app uses the authenticated cloud API; automatic schedules also
 require the persistent worker. The optional local-folder helper is a separate
 Windows executable and must be paired with the test account. See the
@@ -34,6 +40,17 @@ of existing files; and automatic-schedule behavior. The Node tests exercise
 the browser Save As/Save to folder flows and notification permission/event
 behavior. These tests do not prove a deployed Supabase project, Vercel rewrite,
 DigitalOcean volume, cloud worker or Windows helper release works end to end.
+
+The focused deletion checks are also available from the repository root:
+
+```powershell
+node --test supabase\functions\delete-account\jobs.test.mjs supabase\functions\delete-account\router.test.mjs supabase\functions\delete-account\worker.test.mjs supabase\functions\account-storage\write.test.mjs frontend\tests\accountDeletionMfa.test.mjs
+python -m pytest tests\test_account_deletion_gate.py tests\test_account_deletion.py tests\test_local_folder_helper.py tests\test_local_folder_helper_service.py tests\test_supabase_deletion_migration.py -q
+```
+
+The PostgreSQL-backed migration checks require a separately configured,
+disposable local database. Passing unit tests do not substitute for the hosted
+release matrix.
 
 ## Browser workflow and download checks
 

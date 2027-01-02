@@ -83,7 +83,7 @@ def test_sensitive_routes_remain_available_in_local_mode(monkeypatch):
 
 def test_sensitive_routes_accept_valid_auth_in_production(monkeypatch):
     monkeypatch.setenv("ENV", "production")
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": "test-user"})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": "test-user"})
     client = TestClient(fb.app, base_url="https://testserver")
 
     response = client.get("/uploads", headers={"Authorization": "Bearer valid-test-token"})
@@ -94,7 +94,7 @@ def test_sensitive_routes_accept_valid_auth_in_production(monkeypatch):
 def test_authenticated_join_preview_works_in_production(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ENV", "production")
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": "test-user"})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": "test-user"})
     uploads = tmp_path / "data" / "uploads"
     uploads.mkdir(parents=True)
     left = uploads / "left.csv"
@@ -120,7 +120,7 @@ def test_authenticated_join_preview_works_in_production(monkeypatch, tmp_path):
 def test_consent_reads_are_scoped_to_authenticated_user(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ENV", "production")
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": "test-user"})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": "test-user"})
     consent_dir = Path("data") / "consents"
     consent_dir.mkdir(parents=True)
     (consent_dir / "own.json").write_text('{"id":"own","user_id":"test-user"}', encoding="utf-8")
@@ -171,7 +171,7 @@ def test_desktop_isolation_disables_unscoped_team_websocket(monkeypatch):
     monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "1")
     monkeypatch.setenv("FALCONBROOM_DESKTOP_ACCOUNT_ISOLATION", "1")
     monkeypatch.setattr(fb, "TEAM_FEATURES_ENABLED", True)
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": "test-user"})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": "test-user"})
     client = TestClient(fb.app)
 
     with pytest.raises(WebSocketDisconnect) as error:

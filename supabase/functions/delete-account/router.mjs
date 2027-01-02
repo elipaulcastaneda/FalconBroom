@@ -1,13 +1,22 @@
 import { handleDeletionPreflight, supabaseDependencies } from './core.mjs'
 import { deletionJobDependencies, handleDeletionJobRequest } from './jobs.mjs'
 import { deletionWorkerDependencies } from './worker.mjs'
-import { handleDeletionWorkerRequest } from './worker-http.mjs'
+import {
+  handleDeletionLocalCompleteRequest,
+  handleDeletionWorkerRequest,
+} from './worker-http.mjs'
 
-const TEST_PROJECT_URL = 'https://zthtkoekvxplppxanwiu.supabase.co'
-
-export function deletionRouter({ config, enableTestDeletion, workerSecret, createClient, logError }) {
-  const enabled = enableTestDeletion === '1' && config.url === TEST_PROJECT_URL &&
-    typeof workerSecret === 'string' && workerSecret.length >= 32 && workerSecret.length <= 512
+export function deletionRouter({
+  config, enableAccountDeletion, expectedProjectUrl, storageMode, storageBucket, workerSecret, createClient, logError,
+}) {
+  const storageConfigured = storageMode === 'permanently_disabled'
+    || (storageMode === 'managed' && storageBucket === 'falconbroom-account-data')
+  const enabled = enableAccountDeletion === '1'
+    && typeof expectedProjectUrl === 'string'
+    && config.url === expectedProjectUrl
+    && storageConfigured
+    && typeof workerSecret === 'string'
+    && workerSecret.length >= 32 && workerSecret.length <= 512
   const authDeps = supabaseDependencies(createClient, config.url, config.anonKey, config.serviceKey, logError)
   let jobs
   let worker
@@ -16,12 +25,25 @@ export function deletionRouter({ config, enableTestDeletion, workerSecret, creat
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     })
     jobs = deletionJobDependencies(authDeps, admin)
-    worker = deletionWorkerDependencies(admin, logError, { enableClaim: true })
+    worker = deletionWorkerDependencies(admin, logError, {
+      enableClaim: true,
+      storageBucket: storageBucket || 'falconbroom-account-data',
+    })
   }
 
   return request => {
-    if (new URL(request.url).pathname.endsWith('/worker')) {
-      return handleDeletionWorkerRequest(request, { enabled, secret: workerSecret, worker, logError })
+    const pathname = new URL(request.url).pathname
+    if (pathname.endsWith('/worker/local-complete')) {
+      return handleDeletionLocalCompleteRequest(
+        request,
+        { enabled, secret: workerSecret, jobs, logError },
+      )
+    }
+    if (pathname.endsWith('/worker')) {
+      return handleDeletionWorkerRequest(
+        request,
+        { enabled, secret: workerSecret, worker, logError },
+      )
     }
     return enabled
       ? handleDeletionJobRequest(request, jobs)

@@ -413,6 +413,11 @@ def delivery_folders():
 @app.post("/v1/unpair")
 def unpair():
     config = _read_config()
+    _clear_local_pairing(config)
+    return {"paired": False}
+
+
+def _clear_local_pairing(config: dict) -> None:
     device_id = config.get("device_id")
     if device_id:
         try:
@@ -430,7 +435,6 @@ def unpair():
     config["pending"] = {}
     config["seen"] = {}
     _write_config(config)
-    return {"paired": False}
 
 
 @app.post("/v1/folders")
@@ -1244,15 +1248,59 @@ async def _process_schedule(client: httpx.AsyncClient, config: dict, schedule: d
         return
 
 
+async def _consume_account_deletion_request(
+    client: httpx.AsyncClient, config: dict,
+) -> bool:
+    response = await client.get(
+        f"{config['api_url']}/desktop/local-folder-helper/deletion",
+        headers=_headers(config),
+    )
+    if response.status_code == 404:
+        logger.warning("The account service does not support paired-helper deletion requests")
+        return False
+    if not response.is_success:
+        raise RuntimeError("Could not check for an account-deletion request")
+    result = response.json()
+    if not isinstance(result, dict) or not isinstance(result.get("required"), bool):
+        raise RuntimeError("The account service returned an invalid helper deletion request")
+    if not result["required"]:
+        return False
+    request_id = result.get("request_id")
+    if not isinstance(request_id, str) or not re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        request_id,
+        re.IGNORECASE,
+    ):
+        raise RuntimeError("The account service returned an invalid helper deletion request")
+
+    device_id = config["device_id"]
+    api_url = config["api_url"]
+    credential = _credential(device_id)
+    _clear_local_pairing(config)
+    try:
+        acknowledged = await client.post(
+            f"{api_url}/desktop/local-folder-helper/deletion/ack",
+            headers={"Authorization": f"Bearer {credential}"},
+            json={"request_id": request_id},
+        )
+        if not acknowledged.is_success:
+            logger.warning("Paired-helper cleanup completed locally but could not be acknowledged")
+    except httpx.HTTPError:
+        logger.warning("Paired-helper cleanup completed locally but could not be acknowledged")
+    return True
+
+
 async def _sync_once() -> None:
     config = _read_config()
     if not config.get("device_id"):
         return
-    await _register_files(config)
-    await _register_folders(config)
-    await _register_sqlite_databases(config)
-    await _register_delivery_folders(config)
     async with httpx.AsyncClient(timeout=30) as client:
+        if await _consume_account_deletion_request(client, config):
+            return
+        await _register_files(config)
+        await _register_folders(config)
+        await _register_sqlite_databases(config)
+        await _register_delivery_folders(config)
         response = await client.get(
             f"{config['api_url']}/desktop/local-folder-helper/schedules",
             headers=_headers(config),

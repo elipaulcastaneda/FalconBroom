@@ -101,11 +101,27 @@ that FalconBroom cannot delete. Account-owned schedule records are included;
 if you chose to remember a scheduled-delivery ZIP passphrase, it is included
 inside the backup archive and protected by the backup passphrase.
 
+This source revision also contains an opt-in, service-mediated Supabase
+Storage path for selected future objects. It is not connected to the browser's
+ordinary upload and workflow flows, which currently use the FalconBroom API
+and its DigitalOcean-backed account vault. If a deployment enables managed
+Supabase Storage, those selected objects are stored in a private Supabase
+bucket under account ownership; the deployed privacy notice must be updated
+to describe the actual objects, purpose, retention and deletion behavior
+before the path is used for customer data.
+
 For unattended scheduled encrypted ZIP delivery, you may choose to store the
 schedule's ZIP passphrase encrypted in the account workspace. The cloud service
 must be able to access that passphrase to create an archive while your browser
 is closed. If you do not opt in, use a delivery mode that does not require a
 stored passphrase.
+
+FalconBroom's source includes provider-neutral subscription lifecycle records
+and account-deletion checks, but no payment processor is currently connected.
+This framework does not process payments or store payment credentials. Before
+subscriptions are offered, the deployed privacy notice must identify the
+selected processor, the billing information it receives, cancellation and
+retention practices, and any financial records retained after account deletion.
 
 ### Does FalconBroom use my data to train AI models?
 
@@ -119,13 +135,27 @@ Tell us the email address associated with your account and what you are
 requesting. Do not send your password or sensitive file contents. We may ask
 you to verify your identity.
 
-Automated Supabase account and cloud-data deletion is coming soon; it is not
-available in this beta, and no release date is promised. Email us and we will
-promptly process your Supabase account and cloud-data deletion request manually,
-as soon as we reasonably can and within any period the law requires. We may need to verify your identity and
-review shared or otherwise ambiguous data before acting. A request does not
-itself delete your account. Some desktop records are not associated with an
-account and may remain on the device.
+Automated Supabase account and cloud-data deletion is not available in this
+beta. The source contains a feature-flagged implementation, but it is disabled
+for customers and has not passed hosted end-to-end verification. Email us and
+we will process your Supabase account and cloud-data deletion request
+manually, as soon as reasonably possible and within any period the law
+requires. We may need to verify your identity and review shared or otherwise
+ambiguous data before acting. A request does not itself delete your account.
+Some desktop records are not associated with an account and may remain on the
+device.
+
+If automated deletion is enabled in a future release, its server-side scope
+will cover only verified FalconBroom account data and registered objects in
+the managed Supabase bucket when that Storage mode is configured. Account-
+scoped server temporary backup/restore artifacts are included in cleanup, but
+deletion is not secure erasure. It cannot erase downloaded backups or exports,
+offline desktop workspaces, files in folders selected on your computer, or
+copies held by other applications or devices. Shared DigitalOcean volume
+snapshots are not deleted for an individual account; their retention is
+managed separately. An online paired helper may receive a best-effort request
+to clear FalconBroom pairing/settings state, but it does not delete files on
+your computer, and an offline helper cannot be guaranteed to receive it.
 
 In this source revision, the local desktop backend verifies the account online
 and separates new uploads, recipes, outputs, inspections, runs, snapshots,

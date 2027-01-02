@@ -14,7 +14,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ENV", "development")
     monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "0")
     importlib.reload(fb)
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": token})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": token})
     monkeypatch.setattr(fb.celery_process_export_job, "delay", lambda job_id: None)
     monkeypatch.setattr(fb.celery_process_delete_job, "delay", lambda job_id: None)
     return TestClient(fb.app, base_url="https://testserver")
@@ -101,3 +101,20 @@ def test_explicit_local_desktop_mode_keeps_unauthenticated_job_access(client, mo
     response = client.get(f"/jobs/{job_id}")
     assert response.status_code == 200
     assert response.json()["job_id"] == job_id
+
+
+def test_consent_worker_does_not_write_an_account_being_deleted(client):
+    user_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    job_id = fb._write_job({
+        "type": "export_consents",
+        "user_id": user_id,
+        "requester_user_id": user_id,
+        "status": "pending",
+    })
+    fb.account_deletion_gate.write_account_state(user_id, "cloud_deletion_" + "b" * 32)
+    processed = []
+
+    fb._run_consent_job(job_id, lambda job: processed.append(job) or {}, coordinated=False)
+
+    assert processed == []
+    assert fb._read_job(fb._job_file_path(job_id))["status"] == "pending"

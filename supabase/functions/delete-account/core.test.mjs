@@ -170,3 +170,23 @@ test('temporary-session cleanup failure is reported rather than ignored', async 
   assert.equal(result.status, 503)
   assert.equal(rpcCalled, false)
 })
+
+test('MFA assurance lookup is tied to the supplied signed session token', async () => {
+  const calls = []
+  const assurance = {
+    currentLevel: 'aal2',
+    currentAuthenticationMethods: [{ method: 'totp', timestamp: 1700000000 }],
+  }
+  const deps = supabaseDependencies(() => ({
+    auth: {
+      mfa: {
+        getAuthenticatorAssuranceLevel: async token => {
+          calls.push(token)
+          return { data: assurance, error: null }
+        },
+      },
+    },
+  }), 'https://example.invalid', 'public-key', 'server-key', () => {})
+  assert.deepEqual(await deps.getAssuranceLevel('signed-session-token'), assurance)
+  assert.deepEqual(calls, ['signed-session-token'])
+})

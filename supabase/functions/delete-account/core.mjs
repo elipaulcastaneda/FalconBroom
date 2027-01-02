@@ -127,6 +127,14 @@ export function supabaseDependencies(createClient, url, anonKey, serviceKey, log
       if (signOutError) throw new Error('Temporary session cleanup failed')
       return matches
     },
+    async getAssuranceLevel(token) {
+      const { data, error } = await auth.auth.mfa.getAuthenticatorAssuranceLevel(token)
+      if (error || !data || typeof data.currentLevel !== 'string' ||
+          !Array.isArray(data.currentAuthenticationMethods)) {
+        throw new Error('MFA assurance lookup failed')
+      }
+      return data
+    },
     async hasSharedData(userId) {
       const { data, error } = await admin.rpc('falconbroom_account_has_shared_data', { p_user_id: userId })
       if (error || typeof data !== 'boolean') throw new Error('Shared data check failed')

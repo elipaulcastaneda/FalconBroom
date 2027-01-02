@@ -11,6 +11,8 @@ export const supabaseConfigured = /^https?:\/\//.test(SUPABASE_URL) && !!SUPABAS
 export const desktopAccountPublishableKey = isDesktop ? SUPABASE_ANON_KEY : null
 export const isDeletionTestProject = isDesktop && SUPABASE_URL.replace(/\/$/, '') === 'https://zthtkoekvxplppxanwiu.supabase.co'
 export const isDeletionTestEnabled = isDeletionTestProject && import.meta.env.VITE_FALCONBROOM_TEST_ACCOUNT_DELETION === '1'
+export const isAccountDeletionUiEnabled = !isDesktop &&
+  import.meta.env.VITE_FALCONBROOM_ACCOUNT_DELETION_ENABLED === '1'
 export const testDeletionPublishableKey = isDeletionTestProject ? SUPABASE_ANON_KEY : null
 export const passwordRecoveryTracker = createPasswordRecoveryTracker(
   isPasswordRecoveryCallback(typeof window === 'undefined' ? null : window.location),

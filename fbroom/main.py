@@ -35,6 +35,7 @@ if __name__ == '__main__' and __package__ is None:
 from .connectors import resolve_source
 from . import desktop_vault
 from . import account_backup
+from . import account_deletion_gate
 from . import desktop_audit
 from . import desktop_profiles, desktop_recovery
 from . import desktop_remote_services as remote_services
@@ -384,6 +385,7 @@ else:
 
 
 app.add_middleware(DesktopRequestGate)
+app.add_middleware(account_deletion_gate.AccountRequestLockMiddleware)
 
 @app.get("/desktop/remote-services")
 def get_desktop_remote_services():
@@ -988,6 +990,45 @@ def restore_desktop_vault(payload: dict):
     return {"status": "restart_required"}
 
 
+def _account_temporary_directory(user_id: str) -> Path:
+    if not isinstance(user_id, str) or not user_id or len(user_id) > 128:
+        raise ValueError("Invalid account identifier for temporary storage")
+    digest = hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+    base = Path("data") / "temporary"
+    accounts = base / "accounts"
+    target = accounts / digest
+    for path in (Path("data"), base, accounts, target):
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise ValueError("Account temporary storage is redirected")
+    accounts.mkdir(parents=True, exist_ok=True)
+    target.mkdir(exist_ok=True)
+    if target.resolve().parent != accounts.resolve():
+        raise ValueError("Account temporary storage is redirected")
+    return target.resolve()
+
+
+def _remove_account_temporary_data(user_id: str) -> None:
+    if not isinstance(user_id, str) or not user_id or len(user_id) > 128:
+        raise ValueError("Invalid account identifier for temporary storage")
+    base = Path("data") / "temporary"
+    accounts = base / "accounts"
+    target = accounts / hashlib.sha256(user_id.encode("utf-8")).hexdigest()
+    for path in (Path("data"), base, accounts, target):
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise ValueError("Account temporary storage is redirected")
+    if not target.exists():
+        return
+    if target.resolve().parent != accounts.resolve():
+        raise ValueError("Account temporary storage is redirected")
+    for folder, directories, files in os.walk(target, topdown=True, followlinks=False):
+        current = Path(folder)
+        for name in directories + files:
+            child = current / name
+            if child.is_symlink() or getattr(child, "is_junction", lambda: False)():
+                raise ValueError("Account temporary storage contains a redirected path")
+    shutil.rmtree(target)
+
+
 def _account_backup_roots():
     return {
         "uploads": UPLOAD_DIR,
@@ -1007,7 +1048,7 @@ def export_account_vault_backup(payload: dict, request: Request):
     user = _file_access_user(request)
     if not isinstance(user, dict) or not user.get("id"):
         raise HTTPException(status_code=401, detail="Authenticated account required")
-    temp_root = Path("data") / "temporary"
+    temp_root = _account_temporary_directory(str(user["id"]))
     try:
         backup_path = account_backup.create_backup(
             str(user["id"]), _account_backup_roots(), temp_root, payload["passphrase"],
@@ -1025,7 +1066,7 @@ def export_account_vault_backup(payload: dict, request: Request):
             "Pragma": "no-cache",
             "X-Content-Type-Options": "nosniff",
         },
-        background=BackgroundTask(backup_path.unlink, missing_ok=True),
+        background=BackgroundTask(_remove_account_temporary_data, str(user["id"])),
     )
 
 
@@ -1040,7 +1081,8 @@ def restore_account_vault_backup(
         raise HTTPException(status_code=401, detail="Authenticated account required")
     try:
         result = account_backup.restore_backup(
-            str(user["id"]), _account_backup_roots(), Path("data") / "temporary",
+            str(user["id"]), _account_backup_roots(),
+            _account_temporary_directory(str(user["id"])),
             backup_file.file, passphrase,
         )
     except account_backup.AccountBackupError as error:
@@ -2841,6 +2883,10 @@ class AutomaticScheduleTickSpec(BaseModel):
 
 class LocalFolderHelperPairSpec(BaseModel):
     device_name: str
+
+
+class LocalHelperDeletionAckSpec(BaseModel):
+    request_id: str
 
 
 class LocalFolderHelperFoldersSpec(BaseModel):
@@ -4809,9 +4855,7 @@ def _local_helper_record(device_id: str):
     return path, record
 
 
-def _local_helper_auth(request: Request):
-    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
-        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+def _local_helper_credentials(request: Request):
     authorization = request.headers.get("authorization", "")
     scheme, _, credential = authorization.partition(" ")
     prefix, separator, remainder = credential.partition(".")
@@ -4820,14 +4864,125 @@ def _local_helper_auth(request: Request):
             or not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", secret)
             or not re.fullmatch(r"localhelper_[0-9a-f]{32}", device_id)):
         raise HTTPException(status_code=401, detail="Local helper authorization required")
-    path, record = _local_helper_record(device_id)
     digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
+    return device_id, digest
+
+
+def _local_helper_cleanup_request(device_id: str):
+    if not re.fullmatch(r"localhelper_[0-9a-f]{32}", device_id):
+        raise HTTPException(status_code=401, detail="Local helper authorization required")
+    path = account_deletion_gate.helper_cleanup_directory() / f"{device_id}.json"
+    if path.is_symlink():
+        raise HTTPException(status_code=503, detail="Local helper cleanup request is unavailable")
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return path, None
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise HTTPException(status_code=503, detail="Local helper cleanup request is unreadable") from error
+    if (
+        not isinstance(record, dict)
+        or record.get("device_id") != device_id
+        or not isinstance(record.get("user_id"), str)
+        or not _is_uuid(record["user_id"])
+        or not isinstance(record.get("request_id"), str)
+        or not _is_uuid(record["request_id"])
+        or not isinstance(record.get("token_hash"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", record["token_hash"])
+        or not isinstance(record.get("expires_at"), (int, float))
+    ):
+        raise HTTPException(status_code=503, detail="Local helper cleanup request is invalid")
+    return path, record
+
+
+def _local_helper_auth(request: Request):
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+    device_id, digest = _local_helper_credentials(request)
+    path, record = _local_helper_record(device_id)
     if not secrets.compare_digest(digest, record.get("token_hash", "")):
         raise HTTPException(status_code=401, detail="Local helper authorization required")
     owner = record.get("owner")
     if not isinstance(owner, dict) or not owner.get("user_id"):
         raise HTTPException(status_code=401, detail="Local helper account is unavailable")
     return path, record, {"id": str(owner["user_id"])}
+
+
+def _queue_local_helper_cleanup(user_id: str) -> int:
+    request_dir = account_deletion_gate.helper_cleanup_directory()
+    queued = 0
+    for device_path in _record_files(RECIPES_DIR, "localhelper_*.json"):
+        device_id = device_path.stem
+        if not re.fullmatch(r"localhelper_[0-9a-f]{32}", device_id):
+            continue
+        record = _read_record(device_path)
+        owner = record.get("owner")
+        if (
+            record.get("type") != "local_folder_helper"
+            or not isinstance(owner, dict)
+            or str(owner.get("user_id") or "") != str(user_id)
+        ):
+            continue
+        token_hash = record.get("token_hash")
+        if not isinstance(token_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", token_hash):
+            raise ValueError("Paired helper authorization metadata is invalid")
+        request_path = request_dir / f"{device_id}.json"
+        if request_path.is_symlink():
+            raise ValueError("Paired helper cleanup request is redirected")
+        existing = None
+        try:
+            existing = json.loads(request_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        if existing is not None:
+            if (
+                not isinstance(existing, dict)
+                or existing.get("device_id") != device_id
+                or existing.get("user_id") != str(user_id)
+                or not secrets.compare_digest(str(existing.get("token_hash") or ""), token_hash)
+            ):
+                raise ValueError("A conflicting paired helper cleanup request exists")
+            queued += 1
+            continue
+        payload = {
+            "device_id": device_id,
+            "user_id": str(user_id),
+            "request_id": str(uuid4()),
+            "token_hash": token_hash,
+            "expires_at": time.time() + 30 * 24 * 60 * 60,
+        }
+        temporary = request_path.with_name(f".{request_path.name}.{uuid4().hex}.tmp")
+        try:
+            with temporary.open("x", encoding="utf-8") as stream:
+                json.dump(payload, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, request_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        queued += 1
+    return queued
+
+
+def _purge_expired_local_helper_cleanup_requests(now: Optional[float] = None) -> int:
+    current_time = time.time() if now is None else now
+    request_dir = account_deletion_gate.helper_cleanup_directory()
+    removed = 0
+    for path in request_dir.iterdir():
+        match = re.fullmatch(r"(localhelper_[0-9a-f]{32})\.json", path.name)
+        if not match:
+            continue
+        if path.is_symlink():
+            raise RuntimeError("Local helper cleanup request is redirected")
+        try:
+            request_path, record = _local_helper_cleanup_request(match.group(1))
+        except HTTPException:
+            logger.warning("An invalid local helper cleanup request was retained for review")
+            continue
+        if record is not None and record["expires_at"] <= current_time:
+            request_path.unlink(missing_ok=True)
+            removed += 1
+    return removed
 
 
 @app.post("/desktop/local-folder-helper/pair")
@@ -4860,6 +5015,44 @@ def pair_local_folder_helper(spec: LocalFolderHelperPairSpec, request: Request):
         logger.exception("Could not save the local helper pairing")
         raise HTTPException(status_code=500, detail="Could not securely pair this local helper") from error
     return {"device_id": device_id, "device_token": f"fbh1.{device_id}.{secret}"}
+
+
+@app.get("/desktop/local-folder-helper/deletion")
+def local_helper_deletion_request(request: Request):
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+    device_id, digest = _local_helper_credentials(request)
+    request_path, cleanup = _local_helper_cleanup_request(device_id)
+    if cleanup is not None:
+        if not secrets.compare_digest(digest, cleanup["token_hash"]):
+            raise HTTPException(status_code=401, detail="Local helper authorization required")
+        if cleanup["expires_at"] <= time.time():
+            request_path.unlink(missing_ok=True)
+            cleanup = None
+        else:
+            return {"required": True, "request_id": cleanup["request_id"]}
+    _, record = _local_helper_record(device_id)
+    if not secrets.compare_digest(digest, record.get("token_hash", "")):
+        raise HTTPException(status_code=401, detail="Local helper authorization required")
+    return {"required": False}
+
+
+@app.post("/desktop/local-folder-helper/deletion/ack")
+def acknowledge_local_helper_deletion(spec: LocalHelperDeletionAckSpec, request: Request):
+    if not desktop_vault.is_cloud_enabled() or _is_local_desktop_mode():
+        raise HTTPException(status_code=404, detail="Local folder helpers require the cloud account service")
+    device_id, digest = _local_helper_credentials(request)
+    request_path, cleanup = _local_helper_cleanup_request(device_id)
+    if (
+        not _is_uuid(spec.request_id)
+        or cleanup is None
+        or cleanup["expires_at"] <= time.time()
+        or cleanup["request_id"] != spec.request_id
+        or not secrets.compare_digest(digest, cleanup["token_hash"])
+    ):
+        raise HTTPException(status_code=404, detail="Local helper cleanup request not found")
+    request_path.unlink()
+    return {"acknowledged": True}
 
 
 @app.get("/desktop/local-folder-helper/devices")
@@ -10392,9 +10585,24 @@ def _run_consent_job(jid: str, processor, coordinated: bool):
             if desktop_vault.is_initialized() or (_is_local_desktop_mode() and desktop_vault.is_desktop_enabled()):
                 raise
             job = {"id": jid}
-        _update_job_status(jid, "processing")
-        res = processor(job)
-        _update_job_status(jid, "completed" if not res.get('error') else 'failed', res)
+        user_id = job.get("user_id")
+        account_lock = (
+            account_deletion_gate.AccountWriteLock(user_id)
+            if isinstance(user_id, str) and _is_uuid(user_id) and not _is_local_desktop_mode()
+            else None
+        )
+        if account_lock is not None:
+            account_lock.acquire(exclusive=False)
+        try:
+            if account_lock is not None and account_deletion_gate.account_is_blocked(user_id):
+                logger.info("Skipped consent job while account deletion is active")
+                return
+            _update_job_status(jid, "processing")
+            res = processor(job)
+            _update_job_status(jid, "completed" if not res.get('error') else 'failed', res)
+        finally:
+            if account_lock is not None:
+                account_lock.release()
 
 
 @celery_app.task(name='fbroom.process_export_job')
@@ -10643,7 +10851,13 @@ def _team_owner_for(user: dict):
     return None
 
 
-def _get_user_from_token(token: str):
+def _get_user_from_token(
+    token: str,
+    request: Optional[Request] = None,
+    *,
+    allow_deleting: bool = False,
+    create_local: bool = True,
+):
     # Support both pre-existing session files and JWT tokens
     try:
         # if token contains dots assume JWT
@@ -10770,6 +10984,36 @@ def _get_user_from_token(token: str):
                 if not uid:
                     logger.info("Token decoded but no uid found in claims")
                     return None
+                if _is_uuid(str(uid)) and not _is_local_desktop_mode():
+                    try:
+                        if not allow_deleting:
+                            lock = getattr(request.state, "account_write_lock", None) if request else None
+                            if request is not None and lock is None:
+                                lock = account_deletion_gate.AccountWriteLock(str(uid))
+                                lock.acquire(exclusive=False)
+                                try:
+                                    blocked = account_deletion_gate.account_is_blocked(str(uid))
+                                except BaseException:
+                                    lock.release()
+                                    raise
+                                if blocked:
+                                    lock.release()
+                                    request.state.account_deletion_active = True
+                                    return None
+                                request.state.account_write_lock = lock
+                            elif account_deletion_gate.account_is_blocked(str(uid)):
+                                if request is not None:
+                                    request.state.account_deletion_active = True
+                                return None
+                    except account_deletion_gate.AccountDeletionGateError:
+                        logger.exception("Could not verify Supabase account deletion state")
+                        if request is not None:
+                            request.state.account_deletion_unavailable = True
+                        return None
+                    except TimeoutError:
+                        if request is not None:
+                            request.state.account_deletion_active = True
+                        return None
                 local_path = _users_dir() / f"{uid}.json"
                 if local_path.is_file():
                     try:
@@ -10777,19 +11021,23 @@ def _get_user_from_token(token: str):
                     except (OSError, json.JSONDecodeError):
                         local = None
                     if local:
-                        if local.get("account_deletion_status") == "pending":
+                        if not allow_deleting and local.get("account_deletion_status") == "pending":
+                            if request is not None:
+                                request.state.account_deletion_active = True
                             return None
                         return local
+                user = {
+                    'id': uid,
+                    'username': payload.get('email') or str(uid),
+                    'email': payload.get('email'),
+                    'created_at': datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
+                    'role': payload.get('role') or payload.get('app_role') or 'member',
+                    'is_admin': True if (payload.get('role') == 'admin') else False,
+                    'auth_provider': 'supabase' if _is_uuid(uid) else 'local',
+                }
+                if not create_local:
+                    return user
                 try:
-                    user = {
-                        'id': uid,
-                        'username': payload.get('email') or str(uid),
-                        'email': payload.get('email'),
-                        'created_at': datetime.now(timezone.utc).isoformat().replace('+00:00','Z'),
-                        'role': payload.get('role') or payload.get('app_role') or 'member',
-                        'is_admin': True if (payload.get('role') == 'admin') else False,
-                        'auth_provider': 'supabase' if _is_uuid(uid) else 'local',
-                    }
                     p = _users_dir() / f"{uid}.json"
                     p.write_text(json.dumps(user, indent=2, ensure_ascii=False), encoding='utf-8')
                     logger.info(f"Created local user file from token: {p}")
@@ -11011,9 +11259,40 @@ def _require_auth(request: Request):
     if not auth or not auth.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Missing or invalid Authorization header")
     token = auth.split(None, 1)[1].strip()
-    user = _get_user_from_token(token)
+    allow_deleting = request.url.path in {"/account/delete", "/dsar/delete"}
+    user = _get_user_from_token(
+        token,
+        request,
+        allow_deleting=allow_deleting,
+        create_local=not allow_deleting,
+    )
     if not user:
+        if getattr(request.state, "account_deletion_unavailable", False):
+            raise HTTPException(status_code=503, detail="Account data is temporarily unavailable")
+        if getattr(request.state, "account_deletion_active", False):
+            raise HTTPException(status_code=423, detail="Account deletion is in progress")
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    if (
+        _is_supabase_account(user)
+        and not _is_local_desktop_mode()
+        and request.url.path not in {"/account/delete", "/dsar/delete"}
+        and getattr(request.state, "account_write_lock", None) is None
+    ):
+        try:
+            lock = account_deletion_gate.AccountWriteLock(str(user["id"]))
+            lock.acquire(exclusive=False)
+            try:
+                if account_deletion_gate.account_is_blocked(str(user["id"])):
+                    raise HTTPException(status_code=423, detail="Account deletion is in progress")
+            except BaseException:
+                lock.release()
+                raise
+            request.state.account_write_lock = lock
+        except TimeoutError as error:
+            raise HTTPException(status_code=423, detail="Account deletion is in progress") from error
+        except account_deletion_gate.AccountDeletionGateError as error:
+            logger.exception("Could not verify account write coordination")
+            raise HTTPException(status_code=503, detail="Account data is temporarily unavailable") from error
     return user
 
 
@@ -11976,7 +12255,10 @@ async def _start_test_desktop_deletion(spec: DeleteAccountRequest, request: Requ
         "recovery_token": record["recovery_token"],
     })
     status = start.get("status")
-    if status in {"shared_data_review_required", "storage_review_required", "recovery_review_required"}:
+    if status in {
+        "shared_data_review_required", "storage_review_required",
+        "storage_writes_pending", "recovery_review_required",
+    }:
         return {"ok": False, "status": status, "local_status": record["local_status"]}
     job_id = start.get("job_id")
     if start.get("user_id") != user_id or not isinstance(job_id, str) or not _is_uuid(job_id):
@@ -12060,6 +12342,12 @@ async def test_desktop_deletion_status(payload: dict):
 
 def _delete_local_user_data(user_id: str, user_email: Optional[str] = None):
     failures = []
+    try:
+        queued_helpers = _queue_local_helper_cleanup(user_id)
+        if queued_helpers:
+            logger.info("Queued best-effort cleanup for %s paired helper(s)", queued_helpers)
+    except (OSError, ValueError, RuntimeError, desktop_vault.DesktopVaultError):
+        logger.exception("Could not queue best-effort cleanup for paired local helpers")
 
     def remove(path: Path, root: Path):
         try:
@@ -12201,6 +12489,11 @@ def _delete_local_user_data(user_id: str, user_email: Optional[str] = None):
             if isinstance(record, dict) and str(record.get("to") or "").lower() == user_email.lower():
                 remove(path, email_dir)
 
+    try:
+        _remove_account_temporary_data(user_id)
+    except (OSError, ValueError) as error:
+        failures.append(f"account temporary data: {error.__class__.__name__}")
+
     if user_email:
         optouts = _load_privacy_json("opt_outs.json", []) or []
         filtered_optouts = [
@@ -12230,6 +12523,373 @@ def _save_account_deletion_job(job: dict):
             temp_path.unlink()
 
 
+def _supabase_deletion_config():
+    if os.environ.get("FALCONBROOM_ACCOUNT_DELETION_ENABLED") != "1":
+        raise HTTPException(status_code=503, detail="Account deletion is not enabled")
+    project_url = os.environ.get("SUPABASE_URL", "")
+    storage_mode = os.environ.get("FALCONBROOM_ACCOUNT_DELETION_STORAGE_MODE")
+    storage_bucket = os.environ.get("FALCONBROOM_ACCOUNT_DELETION_STORAGE_BUCKET")
+    storage_configured = storage_mode == "permanently_disabled" or (
+        storage_mode == "managed" and storage_bucket == "falconbroom-account-data"
+    )
+    if (
+        not project_url
+        or project_url != os.environ.get("FALCONBROOM_ACCOUNT_DELETION_PROJECT_URL")
+        or not storage_configured
+        or not os.environ.get("SUPABASE_ANON_KEY")
+        or not os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        or not 32 <= len(os.environ.get("FALCONBROOM_DELETION_WORKER_SECRET", "")) <= 512
+        or not desktop_vault.is_cloud_enabled()
+        or not desktop_vault.is_initialized()
+        or not desktop_vault.cloud_migration_complete(Path("data"))
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Account deletion is not safely configured",
+        )
+    try:
+        parsed = httpx.URL(project_url)
+    except Exception as error:
+        raise HTTPException(status_code=503, detail="Account deletion project is invalid") from error
+    if (
+        parsed.scheme != "https"
+        or not parsed.host
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise HTTPException(status_code=503, detail="Account deletion project is invalid")
+    return {
+        "project_url": project_url.rstrip("/"),
+        "publishable_key": os.environ["SUPABASE_ANON_KEY"],
+    }
+
+
+def _cloud_deletion_job_path(job_id: str) -> Path:
+    if not re.fullmatch(r"cloud_deletion_[0-9a-f]{32}", job_id):
+        raise ValueError("Invalid cloud deletion job ID")
+    directory = Path("data") / "account_deletions"
+    if directory.is_symlink():
+        raise RuntimeError("Deletion recovery directory is redirected")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{job_id}.json"
+    if path.is_symlink() or desktop_vault.encrypted_path(path).is_symlink():
+        raise RuntimeError("Deletion recovery record is redirected")
+    return path
+
+
+def _save_cloud_deletion_job(job: dict):
+    if not desktop_vault.is_cloud_enabled() or not desktop_vault.is_initialized():
+        raise RuntimeError("Encrypted deletion recovery is unavailable")
+    path = _cloud_deletion_job_path(job["id"])
+    desktop_vault.write_encrypted_bytes(
+        path,
+        json.dumps(job, ensure_ascii=False).encode("utf-8"),
+    )
+
+
+def _read_cloud_deletion_job(job_id: str) -> dict:
+    path = _cloud_deletion_job_path(job_id)
+    encrypted = desktop_vault.encrypted_path(path)
+    if path.exists() or not encrypted.is_file():
+        raise RuntimeError("Encrypted deletion recovery record is unavailable")
+    try:
+        job = json.loads(desktop_vault.read_text(path))
+    except (OSError, ValueError, RuntimeError) as error:
+        raise RuntimeError("Encrypted deletion recovery record is unreadable") from error
+    if (
+        not isinstance(job, dict)
+        or job.get("id") != job_id
+        or job.get("status") not in {
+            "starting", "awaiting_local", "ready", "processing", "needs_review",
+            "local_review_required", "storage_review_required", "storage_writes_pending",
+            "shared_data_review_required", "recovery_review_required", "completed",
+        }
+        or (
+            job.get("supabase_job_id") is not None
+            and (
+                not isinstance(job.get("supabase_job_id"), str)
+                or not _is_uuid(job["supabase_job_id"])
+            )
+        )
+    ):
+        raise RuntimeError("Encrypted deletion recovery record is invalid")
+    if job.get("status") == "completed":
+        if (
+            job.get("local_status") != "completed"
+            or not isinstance(job.get("supabase_job_id"), str)
+            or not _is_uuid(job["supabase_job_id"])
+        ):
+            raise RuntimeError("Encrypted deletion recovery record is invalid")
+        return job
+    if (
+        not isinstance(job.get("user_id"), str)
+        or not _is_uuid(job["user_id"])
+        or not isinstance(job.get("recovery_token"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", job["recovery_token"])
+        or not isinstance(job.get("recovery_hash"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", job["recovery_hash"])
+        or job["recovery_hash"] != hashlib.sha256(job["recovery_token"].encode()).hexdigest()
+        or job.get("local_status") not in {"pending", "completed", "needs_review"}
+    ):
+        raise RuntimeError("Encrypted deletion recovery record is invalid")
+    return job
+
+
+def _restore_cloud_deletion_tombstones() -> int:
+    if not desktop_vault.is_cloud_enabled() or not desktop_vault.is_initialized():
+        return 0
+    directory = Path("data") / "account_deletions"
+    if directory.is_symlink():
+        raise RuntimeError("Deletion recovery directory is redirected")
+    restored = 0
+    for encrypted in directory.glob("cloud_deletion_*.json.fbenc"):
+        logical = desktop_vault.logical_path(encrypted)
+        job_id = logical.stem
+        job = _read_cloud_deletion_job(job_id)
+        user_id = job.get("user_id")
+        if not user_id:
+            continue
+        state = account_deletion_gate.read_account_state(user_id)
+        if state is None:
+            status = "completed" if job.get("status") == "completed" else (
+                "needs_review" if job.get("local_status") == "needs_review" else "pending"
+            )
+            account_lock = account_deletion_gate.AccountWriteLock(user_id)
+            account_lock.acquire(exclusive=True, timeout=30)
+            try:
+                state = account_deletion_gate.read_account_state(user_id)
+                if state is None:
+                    account_deletion_gate.write_account_state(user_id, job_id, status)
+                    restored += 1
+            finally:
+                account_lock.release()
+            if state is not None and state["job_id"] != job_id:
+                raise RuntimeError("Conflicting account deletion recovery state")
+        elif state["job_id"] != job_id:
+            raise RuntimeError("Conflicting account deletion recovery state")
+    return restored
+
+
+async def _account_deletion_edge_request(config: dict, body: dict, token: Optional[str] = None):
+    headers = {
+        "apikey": config["publishable_key"],
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            response = await client.post(
+                f"{config['project_url']}/functions/v1/delete-account",
+                headers=headers,
+                json=body,
+            )
+    except httpx.HTTPError as error:
+        logger.warning("Account deletion service request failed: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Account deletion service is unavailable") from error
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail="Invalid account deletion service response") from error
+    if not isinstance(result, dict):
+        raise HTTPException(status_code=503, detail="Invalid account deletion service response")
+    return response.status_code, result
+
+
+async def _account_deletion_worker_request(config: dict, body: dict):
+    headers = {
+        "apikey": config["publishable_key"],
+        "Authorization": f"Bearer {config['publishable_key']}",
+        "x-falconbroom-worker-secret": os.environ["FALCONBROOM_DELETION_WORKER_SECRET"],
+        "Content-Type": "application/json",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=False) as client:
+            response = await client.post(
+                f"{config['project_url']}/functions/v1/delete-account/worker/local-complete",
+                headers=headers,
+                json=body,
+            )
+    except httpx.HTTPError as error:
+        logger.warning("Account deletion acknowledgement failed: %s", type(error).__name__)
+        raise HTTPException(status_code=503, detail="Account deletion acknowledgement failed") from error
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise HTTPException(status_code=503, detail="Invalid account deletion acknowledgement") from error
+    if response.status_code != 200 or not isinstance(result, dict) or result.get("status") != "accepted":
+        raise HTTPException(status_code=503, detail="Account deletion acknowledgement failed")
+    return result
+
+
+async def _start_supabase_account_deletion(user: dict, request: Request, password: str):
+    config = _supabase_deletion_config()
+    user_id = str(user.get("id") or "")
+    if not _is_uuid(user_id):
+        raise HTTPException(status_code=401, detail="Invalid Supabase account ID")
+    authorization = request.headers.get("authorization", "")
+    match = re.fullmatch(r"Bearer ([^\s]+)", authorization, re.IGNORECASE)
+    if not match:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    token = match.group(1)
+
+    deletion_lock = account_deletion_gate.AccountWriteLock(user_id)
+    try:
+        deletion_lock.acquire(exclusive=True, timeout=10)
+    except TimeoutError as error:
+        raise HTTPException(status_code=423, detail="Account has active requests; retry deletion") from error
+    try:
+        state = account_deletion_gate.read_account_state(user_id)
+        if state is None:
+            job_id = f"cloud_deletion_{uuid4().hex}"
+            recovery_token = secrets.token_hex(32)
+            job = {
+                "id": job_id,
+                "user_id": user_id,
+                "email": user.get("email"),
+                "recovery_token": recovery_token,
+                "recovery_hash": hashlib.sha256(recovery_token.encode("ascii")).hexdigest(),
+                "status": "starting",
+                "local_status": "pending",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                _save_cloud_deletion_job(job)
+                account_deletion_gate.write_account_state(user_id, job_id)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Could not persist account deletion recovery state",
+                ) from error
+        else:
+            job_id = state["job_id"]
+            try:
+                job = _read_cloud_deletion_job(job_id)
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.exception("Account deletion recovery state requires review")
+                raise HTTPException(status_code=409, detail="Account deletion recovery state requires review") from error
+            if job.get("user_id") not in (None, user_id):
+                raise HTTPException(status_code=409, detail="Account deletion recovery state requires review")
+
+        if state and state["status"] == "completed":
+            return {"ok": True, "job_id": job["supabase_job_id"], "status": "completed"}
+
+        start_status, started = await _account_deletion_edge_request(
+            config,
+            {
+                "action": "start",
+                "password": password,
+                "confirm_text": "DELETE MY ACCOUNT",
+                "recovery_token": job["recovery_token"],
+            },
+            token,
+        )
+        if start_status == 409 and started.get("status") in {
+            "mfa_review_required", "mfa_step_up_required", "mfa_method_not_supported",
+        }:
+            if state is None:
+                account_deletion_gate.clear_pending_account_state(user_id, job_id)
+                desktop_vault.delete(_cloud_deletion_job_path(job_id))
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "A recent TOTP or WebAuthn verification is required; no new deletion was started"
+                    if started.get("status") == "mfa_step_up_required"
+                    else "This MFA method is not supported for automated deletion; contact support"
+                ),
+            )
+        if start_status != 200:
+            raise HTTPException(status_code=503, detail="Account deletion service is unavailable")
+
+        remote_status = started.get("status")
+        supabase_job_id = started.get("job_id")
+        if remote_status == "billing_review_required" and not supabase_job_id:
+            if job.get("supabase_job_id") is not None:
+                raise HTTPException(status_code=409, detail="Account deletion recovery state requires review")
+            desktop_vault.delete(_cloud_deletion_job_path(job_id))
+            account_deletion_gate.clear_unstarted_account_state(user_id, job_id)
+            return {"ok": False, "job_id": None, "status": "billing_review_required"}
+        if remote_status in {
+            "storage_review_required",
+            "storage_writes_pending",
+            "shared_data_review_required",
+            "recovery_review_required",
+        } and not supabase_job_id:
+            job["status"] = remote_status
+            job["local_status"] = "needs_review"
+            _save_cloud_deletion_job(job)
+            account_deletion_gate.write_account_state(user_id, job_id, "needs_review")
+            return {"ok": False, "job_id": job_id, "status": remote_status}
+        if (
+            started.get("user_id") != user_id
+            or not isinstance(supabase_job_id, str)
+            or not _is_uuid(supabase_job_id)
+            or remote_status not in {"awaiting_local", "ready", "processing", "needs_review", "completed"}
+        ):
+            raise HTTPException(status_code=503, detail="Invalid account deletion service response")
+        if job.get("supabase_job_id") not in (None, supabase_job_id):
+            raise HTTPException(status_code=409, detail="Account deletion recovery state requires review")
+        job["supabase_job_id"] = str(UUID(supabase_job_id))
+        job["status"] = remote_status
+        _save_cloud_deletion_job(job)
+
+        if remote_status == "awaiting_local":
+            if job["local_status"] != "completed":
+                try:
+                    _check_desktop_deletion_ownership()
+                    _check_desktop_deletion_auxiliary_ownership(user_id)
+                    _delete_local_user_data(user_id, job.get("email"))
+                    (_users_dir() / f"{user_id}.json").unlink(missing_ok=True)
+                except (OSError, ValueError, RuntimeError) as error:
+                    logger.exception("Local account deletion paused for review")
+                    job["status"] = "local_review_required"
+                    job["local_status"] = "needs_review"
+                    _save_cloud_deletion_job(job)
+                    account_deletion_gate.write_account_state(user_id, job_id, "needs_review")
+                    return {"ok": False, "job_id": job_id, "status": "local_review_required"}
+                job["local_status"] = "completed"
+                _save_cloud_deletion_job(job)
+
+            acknowledgement = await _account_deletion_worker_request(
+                config,
+                {
+                    "user_id": user_id,
+                    "job_id": job["supabase_job_id"],
+                    "recovery_hash": job["recovery_hash"],
+                },
+            )
+            job["status"] = "ready"
+            _save_cloud_deletion_job(job)
+            return {
+                "ok": True,
+                "job_id": job["supabase_job_id"],
+                "status": "ready",
+                "local_status": "completed",
+            }
+
+        if remote_status == "completed":
+            if job["local_status"] != "completed":
+                raise HTTPException(status_code=409, detail="Account deletion recovery state requires review")
+            job.update(status="completed", completed_at=datetime.now(timezone.utc).isoformat())
+            job.pop("recovery_token", None)
+            job.pop("recovery_hash", None)
+            job.pop("user_id", None)
+            job.pop("email", None)
+            _save_cloud_deletion_job(job)
+            account_deletion_gate.write_account_state(user_id, job_id, "completed")
+        return {
+            "ok": remote_status != "needs_review",
+            "job_id": supabase_job_id,
+            "status": remote_status,
+            "local_status": job["local_status"],
+        }
+    finally:
+        deletion_lock.release()
+
+
 async def _process_account_deletion_job(job: dict):
     user_id = job["user_id"]
     user_file = _users_dir() / f"{user_id}.json"
@@ -12239,6 +12899,11 @@ async def _process_account_deletion_job(job: dict):
             "email": job.get("email"),
             "auth_provider": job.get("auth_provider"),
         }
+        if _is_supabase_account(user):
+            raise RuntimeError(
+                "Supabase account deletion is disabled until its hosted write-fencing "
+                "and recovery flow has been verified"
+            )
         if user_file.is_file() and user.get("account_deletion_status") != "pending":
             user["account_deletion_status"] = "pending"
             user_file.write_text(json.dumps(user, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -12335,6 +13000,14 @@ async def _process_account_deletion_job(job: dict):
 async def _start_account_deletion(user: dict):
     if _is_supabase_account(user) and os.environ.get("FALCONBROOM_DESKTOP_SECRET"):
         raise HTTPException(status_code=503, detail="Supabase account deletion is not yet available in the desktop app; contact support")
+    if _is_supabase_account(user):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Supabase account deletion is temporarily unavailable until the "
+                "hosted write-fencing and recovery flow has been verified."
+            ),
+        )
     user_id = str(user.get("id") or "")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", user_id):
         raise HTTPException(status_code=401, detail="Authenticated user required")
@@ -12377,11 +13050,20 @@ async def dsar_delete(request: Request, payload: dict):
                 verified = _verify_password(pwd, user["pw_salt"], user["pw_hash"])
         if not verified:
             raise HTTPException(status_code=401, detail="Identity verification failed")
+        if _is_supabase_account(user):
+            if not isinstance(pwd, str) or not pwd:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Password reauthentication is required for account deletion",
+                )
+            if os.environ.get("FALCONBROOM_ACCOUNT_DELETION_ENABLED") == "1":
+                return await _start_supabase_account_deletion(user, request, pwd)
         return await _start_account_deletion(user)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        logger.exception("DSAR deletion request failed")
+        raise HTTPException(status_code=503, detail="Account deletion service is unavailable") from error
 
 
 @app.post("/dsar/verify")
@@ -12584,6 +13266,9 @@ async def _startup_event():
                 _perform_data_migrations()
                 if desktop_vault.is_cloud_enabled():
                     desktop_vault.mark_cloud_migration_complete()
+                    restored = _restore_cloud_deletion_tombstones()
+                    if restored:
+                        logger.info("Restored %s pending account deletion tombstones", restored)
 
         await asyncio.to_thread(_finish_startup_migrations)
     except Exception as e:
@@ -13587,13 +14272,17 @@ async def ws_shared(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     token = websocket.query_params.get("token") or ""
-    user = _get_user_from_token(token) if token else None
+    auth_request = Request(websocket.scope)
+    user = _get_user_from_token(token, auth_request) if token else None
     if not user:
+        lock = getattr(auth_request.state, "account_write_lock", None)
+        if lock is not None:
+            lock.release()
         await websocket.close(code=1008)
         return
-    await websocket.accept()
-    _connected_ws.add(websocket)
     try:
+        await websocket.accept()
+        _connected_ws.add(websocket)
         # send initial state scoped to this user's team
         try:
             init = _shared_uploads_for(user)
@@ -13607,6 +14296,11 @@ async def ws_shared(websocket: WebSocket):
         _connected_ws.discard(websocket)
     except Exception:
         _connected_ws.discard(websocket)
+    finally:
+        _connected_ws.discard(websocket)
+        lock = getattr(auth_request.state, "account_write_lock", None)
+        if lock is not None:
+            lock.release()
 
 
 @app.get("/me")
@@ -14282,21 +14976,17 @@ async def admin_list_supabase_users(request: Request):
 
 
 @app.post('/admin/supabase/user/delete')
-async def admin_delete_supabase_user(payload: dict, request: Request):
-    """Admin-only: delete a Supabase auth user by id (uses service-role key).
-    Body: { user_id: '<uuid>' }
-    """
+async def admin_delete_supabase_user(request: Request):
+    """Keep direct Auth deletion disabled to prevent orphaning account data."""
     try:
         _admin_precheck(request)
-        uid = payload.get('user_id')
-        if not uid:
-            raise HTTPException(status_code=400, detail='Missing user_id')
-        r = await _call_supabase_service_role(f'/auth/v1/admin/users/{uid}', method='DELETE')
-        _consent_audit('admin_supabase_delete_user', {'by': _get_request_audit_context(request), 'target': uid, 'status': getattr(r, 'status_code', None)})
-        status = getattr(r, 'status_code', None)
-        if status not in (200, 204):
-            raise HTTPException(status_code=502, detail=f"Supabase delete user failed: {status}")
-        return {'ok': True}
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Direct Supabase Auth deletion is disabled until the complete "
+                "account-data deletion flow has been verified."
+            ),
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -14317,6 +15007,14 @@ async def admin_supabase_rpc(payload: dict, request: Request):
         fn = (payload.get('function') or '').strip() if payload else ''
         if not fn:
             raise HTTPException(status_code=400, detail='Missing function name')
+        normalized_function = fn.lower()
+        if normalized_function.startswith("falconbroom_") and any(
+            action in normalized_function for action in ("delete", "deletion", "reserve", "claim")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Account-deletion RPCs are unavailable through the admin endpoint.",
+            )
         params = payload.get('params') if payload and 'params' in payload else None
         # call the Supabase REST RPC endpoint
         path = f"/rest/v1/rpc/{fn}"
@@ -14408,6 +15106,8 @@ async def account_delete(spec: DeleteAccountRequest, request: Request):
                 spec.password,
                 str(user.get("id") or ""),
             )
+            if os.environ.get("FALCONBROOM_ACCOUNT_DELETION_ENABLED") == "1":
+                return await _start_supabase_account_deletion(user, request, spec.password)
         elif not (
             user.get("pw_salt")
             and user.get("pw_hash")
@@ -14417,14 +15117,167 @@ async def account_delete(spec: DeleteAccountRequest, request: Request):
         return await _start_account_deletion(user)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as error:
+        logger.exception("Account deletion request failed")
+        raise HTTPException(status_code=503, detail="Account deletion service is unavailable") from error
+
+
+@app.get("/admin/account-deletion/{job_id}")
+async def get_account_deletion_status(job_id: str, request: Request):
+    try:
+        _require_admin(request)
+        if re.fullmatch(r"cloud_deletion_[0-9a-f]{32}", job_id):
+            job = _read_cloud_deletion_job(job_id)
+            return {
+                "job_id": job_id,
+                "status": job.get("status"),
+                "local_status": job.get("local_status"),
+                "supabase_job_id": job.get("supabase_job_id"),
+                "created_at": job.get("created_at"),
+                "completed_at": job.get("completed_at"),
+            }
+        if not re.fullmatch(r"deletion_[0-9a-f]{32}", job_id):
+            raise HTTPException(status_code=404, detail="Deletion job not found")
+        job_path = Path("data") / "account_deletions" / f"{job_id}.json"
+        if not job_path.is_file() or job_path.is_symlink():
+            raise HTTPException(status_code=404, detail="Deletion job not found")
+        job = json.loads(job_path.read_text(encoding="utf-8"))
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise HTTPException(status_code=409, detail="Deletion job requires review")
+        return {
+            "job_id": job_id,
+            "status": job.get("status"),
+            "steps": {
+                key: value
+                for key, value in (job.get("steps") or {}).items()
+                if key in {"local_data", "supabase_data", "supabase_storage", "supabase_auth"}
+                and value in {"pending", "completed", "skipped"}
+            } if isinstance(job.get("steps"), dict) else {},
+            "created_at": job.get("created_at"),
+            "completed_at": job.get("completed_at"),
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Unable to read account deletion status")
+        raise HTTPException(status_code=503, detail="Deletion status is unavailable") from error
+
+
+@app.post("/admin/account-deletion/{job_id}/resolve-local-review")
+async def resolve_account_deletion_local_review(job_id: str, request: Request):
+    try:
+        admin = _require_admin(request)
+        if not re.fullmatch(r"cloud_deletion_[0-9a-f]{32}", job_id):
+            raise HTTPException(status_code=404, detail="Deletion job not found")
+        try:
+            confirmation = await request.json()
+        except (ValueError, UnicodeDecodeError) as error:
+            raise HTTPException(status_code=400, detail="Explicit review confirmation is required") from error
+        if confirmation != {"confirmation": "REVIEWED LOCAL OWNERSHIP"}:
+            raise HTTPException(status_code=400, detail="Explicit review confirmation is required")
+
+        _supabase_deletion_config()
+        job = _read_cloud_deletion_job(job_id)
+        if (
+            job.get("status") not in {"local_review_required", "awaiting_local"}
+            or job.get("local_status") != "needs_review"
+        ):
+            raise HTTPException(status_code=409, detail="Local deletion does not require review resolution")
+        user_id = job["user_id"]
+        if not isinstance(job.get("supabase_job_id"), str) or not _is_uuid(job["supabase_job_id"]):
+            raise HTTPException(status_code=409, detail="Deletion recovery state requires review")
+
+        account_lock = account_deletion_gate.AccountWriteLock(user_id)
+        try:
+            account_lock.acquire(exclusive=True, timeout=10)
+        except TimeoutError as error:
+            raise HTTPException(status_code=423, detail="Account has active requests; retry review resolution") from error
+        try:
+            state = account_deletion_gate.read_account_state(user_id)
+            if state is None or state["job_id"] != job_id or state["status"] != "needs_review":
+                raise HTTPException(status_code=409, detail="Deletion recovery state requires review")
+            _append_audit_event(
+                Path("data") / "account_deletions" / "audit",
+                "local_review_resolution_started",
+                {"job_id": job_id, "admin_id": admin.get("id")},
+            )
+            try:
+                _check_desktop_deletion_ownership()
+                _check_desktop_deletion_auxiliary_ownership(user_id)
+                _delete_local_user_data(user_id, job.get("email"))
+                (_users_dir() / f"{user_id}.json").unlink(missing_ok=True)
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.warning("Local account deletion still requires review for job %s", job_id)
+                raise HTTPException(
+                    status_code=409,
+                    detail="Local ownership checks still require review; no remote deletion was authorized",
+                ) from error
+            job["local_status"] = "completed"
+            job["status"] = "awaiting_local"
+            _save_cloud_deletion_job(job)
+            account_deletion_gate.write_account_state(user_id, job_id, "pending")
+            return {"ok": True, "job_id": job_id, "status": "awaiting_remote_ack"}
+        finally:
+            account_lock.release()
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Unable to resolve account deletion local review")
+        raise HTTPException(status_code=503, detail="Deletion review resolution is unavailable") from error
 
 
 @app.post("/admin/account-deletion/{job_id}/retry")
 async def retry_account_deletion(job_id: str, request: Request):
     try:
         _require_admin(request)
+        if re.fullmatch(r"cloud_deletion_[0-9a-f]{32}", job_id):
+            _supabase_deletion_config()
+            job = _read_cloud_deletion_job(job_id)
+            if job.get("status") == "completed":
+                return {"ok": True, "job_id": job_id, "status": "completed"}
+            if (
+                job.get("local_status") != "completed"
+                or not isinstance(job.get("supabase_job_id"), str)
+                or not _is_uuid(job["supabase_job_id"])
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Local deletion is incomplete or requires review",
+                )
+            response = await _call_supabase_service_role(
+                "/rest/v1/rpc/falconbroom_resume_deletion_job_guarded",
+                method="POST",
+                json_body={
+                    "p_job_id": job["supabase_job_id"],
+                    "p_recovery_hash": job["recovery_hash"],
+                },
+            )
+            if getattr(response, "status_code", None) != 200:
+                raise HTTPException(status_code=503, detail="Deletion retry service is unavailable")
+            try:
+                status = response.json()
+            except (ValueError, AttributeError) as error:
+                raise HTTPException(status_code=503, detail="Invalid deletion retry response") from error
+            if status == "ready":
+                job["status"] = "ready"
+                _save_cloud_deletion_job(job)
+                account_deletion_gate.write_account_state(job["user_id"], job_id, "pending")
+            elif status not in {
+                "needs_review", "storage_review_required", "shared_data_review_required",
+                "storage_writes_pending", "auth_review_required", "not_found",
+                "awaiting_local", "processing", "completed", "billing_review_required",
+            }:
+                raise HTTPException(status_code=503, detail="Invalid deletion retry response")
+            if status == "completed":
+                user_id = job["user_id"]
+                job.update(status="completed", completed_at=datetime.now(timezone.utc).isoformat())
+                job.pop("recovery_token", None)
+                job.pop("recovery_hash", None)
+                job.pop("user_id", None)
+                job.pop("email", None)
+                _save_cloud_deletion_job(job)
+                account_deletion_gate.write_account_state(user_id, job_id, "completed")
+            return {"ok": status in {"ready", "completed"}, "job_id": job_id, "status": status}
         if not re.fullmatch(r"deletion_[0-9a-f]{32}", job_id):
             raise HTTPException(status_code=404, detail="Deletion job not found")
         job_path = Path("data") / "account_deletions" / f"{job_id}.json"

@@ -1,3 +1,5 @@
+import asyncio
+import hashlib
 import importlib
 import json
 import os
@@ -7,9 +9,27 @@ import pytest
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from fbroom import main as fb
 from fbroom import desktop_vault
+
+
+def test_account_deletion_removes_only_its_server_temporary_artifacts(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(desktop_vault, "_root", None)
+    monkeypatch.setattr(desktop_vault, "_master_key", None)
+    monkeypatch.setattr(desktop_vault, "_cloud_mode", False)
+    (Path("data") / "uploads").mkdir(parents=True, exist_ok=True)
+    user_temp = fb._account_temporary_directory("account-a")
+    other_temp = fb._account_temporary_directory("account-b")
+    (user_temp / "orphaned-restore-plaintext.tmp").write_text("private", encoding="utf-8")
+    (other_temp / "other-account-backup.fbaccountbackup").write_bytes(b"encrypted")
+
+    fb._delete_local_user_data("account-a")
+
+    assert not user_temp.exists()
+    assert (other_temp / "other-account-backup.fbaccountbackup").read_bytes() == b"encrypted"
 
 
 @pytest.fixture
@@ -510,7 +530,7 @@ class FakeSupabaseResponse:
         return self.payload
 
 
-def test_supabase_account_deletion_clears_database_storage_and_auth(
+def test_supabase_account_deletion_fails_closed_before_local_or_cloud_changes(
     account_client, monkeypatch
 ):
     user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
@@ -521,52 +541,34 @@ def test_supabase_account_deletion_clears_database_storage_and_auth(
         "username": "supabase@example.com",
     }
     Path("data/users").mkdir(parents=True, exist_ok=True)
-    (Path("data/users") / f"{user_id}.json").write_text(json.dumps(user), encoding="utf-8")
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: user)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.write_text(json.dumps(user), encoding="utf-8")
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: user)
 
     async def verify_password(email, password, expected_user_id):
         assert email == user["email"]
         assert password == "correct-password"
         assert expected_user_id == user_id
 
-    calls = []
-
-    async def supabase_call(path, method="GET", json_body=None):
-        calls.append((path, method, json_body))
-        if path == "/rest/v1/rpc/falconbroom_delete_user_data":
-            return FakeSupabaseResponse(
-                200,
-                {"storage_objects": [{"bucket_id": "uploads", "name": "users/private.csv"}]},
-            )
-        return FakeSupabaseResponse(204)
-
     monkeypatch.setattr(fb, "_verify_supabase_password", verify_password)
-    monkeypatch.setattr(fb, "_call_supabase_service_role", supabase_call)
+    monkeypatch.setattr(
+        fb,
+        "_call_supabase_service_role",
+        lambda *args, **kwargs: pytest.fail("Supabase deletion must not be attempted"),
+    )
 
     response = account_client.post(
         "/account/delete",
         headers={"Authorization": "Bearer supabase-token"},
         json={"password": "correct-password", "confirm_text": "DELETE MY ACCOUNT"},
     )
-    assert response.status_code == 200
-    assert response.json()["status"] == "completed"
-    assert calls == [
-        (
-            "/rest/v1/rpc/falconbroom_delete_user_data",
-            "POST",
-            {"p_user_id": user_id},
-        ),
-        (
-            "/storage/v1/object/uploads",
-            "DELETE",
-            {"prefixes": ["users/private.csv"]},
-        ),
-        (f"/auth/v1/admin/users/{user_id}", "DELETE", None),
-    ]
-    assert not (Path("data/users") / f"{user_id}.json").exists()
+    assert response.status_code == 503
+    assert user_file.is_file()
+    assert json.loads(user_file.read_text(encoding="utf-8")) == user
+    assert not (Path("data/account_deletions")).exists()
 
 
-def test_supabase_deletion_failure_is_tracked_and_admin_retry_completes(
+def test_supabase_dsar_deletion_fails_closed_before_local_or_cloud_changes(
     account_client, monkeypatch
 ):
     user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
@@ -576,40 +578,80 @@ def test_supabase_deletion_failure_is_tracked_and_admin_retry_completes(
         "auth_provider": "supabase",
     }
     Path("data/users").mkdir(parents=True, exist_ok=True)
-    (Path("data/users") / f"{user_id}.json").write_text(json.dumps(user), encoding="utf-8")
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: user)
-    monkeypatch.setattr(fb, "_verify_supabase_password", lambda *args: _resolved())
-    calls = {"count": 0}
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.write_text(json.dumps(user), encoding="utf-8")
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: user)
 
-    async def supabase_call(path, method="GET", json_body=None):
-        calls["count"] += 1
-        if calls["count"] == 1:
-            return FakeSupabaseResponse(500)
-        if path == "/rest/v1/rpc/falconbroom_delete_user_data":
-            return FakeSupabaseResponse(200, {"storage_objects": []})
-        return FakeSupabaseResponse(204)
+    async def verify_password(email, password, expected_user_id):
+        assert (email, password, expected_user_id) == (
+            user["email"],
+            "correct-password",
+            user_id,
+        )
 
-    monkeypatch.setattr(fb, "_call_supabase_service_role", supabase_call)
-    failed = account_client.post(
-        "/account/delete",
-        headers={"Authorization": "Bearer supabase-token"},
-        json={"password": "correct-password", "confirm_text": "DELETE MY ACCOUNT"},
+    monkeypatch.setattr(fb, "_verify_supabase_password", verify_password)
+    monkeypatch.setattr(
+        fb,
+        "_call_supabase_service_role",
+        lambda *args, **kwargs: pytest.fail("Supabase deletion must not be attempted"),
     )
-    assert failed.status_code == 200
-    assert failed.json()["status"] == "needs_attention"
-    assert (Path("data/users") / f"{user_id}.json").is_file()
+    response = account_client.post(
+        "/dsar/delete",
+        headers={"Authorization": "Bearer supabase-token"},
+        json={"password": "correct-password"},
+    )
 
+    assert response.status_code == 503
+    assert user_file.is_file()
+    assert json.loads(user_file.read_text(encoding="utf-8")) == user
+    assert not Path("data/account_deletions").exists()
+
+
+def test_legacy_supabase_deletion_job_retry_fails_closed_before_local_changes(
+    account_client, monkeypatch
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    user = {
+        "id": user_id,
+        "email": "supabase@example.com",
+        "auth_provider": "supabase",
+    }
+    Path("data/users").mkdir(parents=True, exist_ok=True)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.write_text(json.dumps(user), encoding="utf-8")
+    job_id = "deletion_" + "a" * 32
+    job = {
+        "id": job_id,
+        "user_id": user_id,
+        "email": user["email"],
+        "auth_provider": "supabase",
+        "status": "in_progress",
+        "steps": {
+            "local_data": "pending",
+            "supabase_data": "pending",
+            "supabase_storage": "pending",
+            "supabase_auth": "pending",
+        },
+    }
+    deletion_dir = Path("data/account_deletions")
+    deletion_dir.mkdir(parents=True)
+    (deletion_dir / f"{job_id}.json").write_text(json.dumps(job), encoding="utf-8")
     monkeypatch.setattr(fb, "_require_admin", lambda request: {"id": "admin"})
+    monkeypatch.setattr(
+        fb,
+        "_call_supabase_service_role",
+        lambda *args, **kwargs: pytest.fail("Supabase deletion must not be attempted"),
+    )
+
     retried = account_client.post(
-        f"/admin/account-deletion/{failed.json()['job_id']}/retry"
+        f"/admin/account-deletion/{job_id}/retry"
     )
     assert retried.status_code == 200
-    assert retried.json()["status"] == "completed"
-    assert not (Path("data/users") / f"{user_id}.json").exists()
-
-
-async def _resolved():
-    return None
+    assert retried.json()["status"] == "needs_attention"
+    assert user_file.is_file()
+    assert json.loads(user_file.read_text(encoding="utf-8")) == user
+    persisted_job = json.loads((deletion_dir / f"{job_id}.json").read_text(encoding="utf-8"))
+    assert persisted_job["steps"]["local_data"] == "pending"
 
 
 def test_supabase_es256_token_uses_documented_jwks_endpoint(account_client, monkeypatch):
@@ -636,6 +678,40 @@ def test_supabase_es256_token_uses_documented_jwks_endpoint(account_client, monk
     assert user is not None
     assert user["id"] == "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
     assert requested_urls == ["https://example.supabase.co/auth/v1/.well-known/jwks.json"]
+
+
+def test_supabase_authentication_holds_write_lock_and_deletion_auth_does_not_recreate_user(
+    account_client, monkeypatch,
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    supabase_secret = "test-supabase-jwt-secret-with-32-bytes"
+    monkeypatch.setenv("SUPABASE_JWT_SECRET", supabase_secret)
+    monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "0")
+    token = jwt.encode(
+        {"sub": user_id, "email": "supabase@example.com"},
+        supabase_secret,
+        algorithm=fb.JWT_ALGO,
+    )
+    request = Request({"type": "http", "state": {}})
+    user = fb._get_user_from_token(token, request)
+    assert user["id"] == user_id
+
+    assert request.state.account_write_lock._held
+    request.state.account_write_lock.release()
+
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.unlink()
+    fb.account_deletion_gate.write_account_state(user_id, "deletion_1")
+    assert fb._get_user_from_token(token) is None
+
+    recovery_user = fb._get_user_from_token(
+        token,
+        request,
+        allow_deleting=True,
+        create_local=False,
+    )
+    assert recovery_user["id"] == user_id
+    assert not user_file.exists()
 
 
 def test_service_role_delete_supports_json_body(account_client, monkeypatch):
@@ -673,3 +749,412 @@ def test_service_role_delete_supports_json_body(account_client, monkeypatch):
     assert calls == [
         ("DELETE", "https://example.supabase.co/storage/v1/object/test-bucket", {"prefixes": ["synthetic.txt"]})
     ]
+
+
+def test_enabled_supabase_deletion_fences_writes_and_acknowledges_after_local_cleanup(
+    account_client, monkeypatch, request
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    user = {
+        "id": user_id,
+        "email": "supabase@example.com",
+        "auth_provider": "supabase",
+        "username": "supabase@example.com",
+    }
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    desktop_vault.mark_cloud_migration_complete()
+    monkeypatch.setenv("FALCONBROOM_ACCOUNT_DELETION_ENABLED", "1")
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_ANON_KEY", "publishable-test-key")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role-key")
+    monkeypatch.setenv("FALCONBROOM_ACCOUNT_DELETION_PROJECT_URL", "https://example.supabase.co")
+    monkeypatch.setenv("FALCONBROOM_ACCOUNT_DELETION_STORAGE_MODE", "managed")
+    monkeypatch.setenv(
+        "FALCONBROOM_ACCOUNT_DELETION_STORAGE_BUCKET",
+        "falconbroom-account-data",
+    )
+    monkeypatch.setenv("FALCONBROOM_DELETION_WORKER_SECRET", "w" * 32)
+    monkeypatch.delenv("FALCONBROOM_DESKTOP_SECRET", raising=False)
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: user)
+
+    async def verify_password(email, password, expected_user_id):
+        assert (email, password, expected_user_id) == (
+            user["email"],
+            "correct-password",
+            user_id,
+        )
+
+    monkeypatch.setattr(fb, "_verify_supabase_password", verify_password)
+    edge_calls = []
+    acknowledgement_calls = []
+    remote_job_id = "7b1e2269-1961-4ccc-9b40-1e682d58f09f"
+
+    async def edge_request(config, body, token=None):
+        edge_calls.append((body, token))
+        if body["action"] == "start":
+            return 200, {
+                "status": "awaiting_local",
+                "job_id": remote_job_id,
+                "user_id": user_id,
+                "email": user["email"],
+            }
+        return 200, {"status": "accepted", "job_id": remote_job_id}
+
+    monkeypatch.setattr(fb, "_account_deletion_edge_request", edge_request)
+
+    async def worker_request(config, body):
+        acknowledgement_calls.append(body)
+        return {"status": "accepted", "job_id": remote_job_id}
+
+    monkeypatch.setattr(fb, "_account_deletion_worker_request", worker_request)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.parent.mkdir(parents=True, exist_ok=True)
+    user_file.write_text(json.dumps(user), encoding="utf-8")
+
+    response = account_client.post(
+        "/account/delete",
+        headers={"Authorization": "Bearer verified-token"},
+        json={"password": "correct-password", "confirm_text": "DELETE MY ACCOUNT"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "job_id": remote_job_id,
+        "status": "ready",
+        "local_status": "completed",
+    }
+    assert [call[0]["action"] for call in edge_calls] == ["start"]
+    assert edge_calls[0][1] == "verified-token"
+    assert acknowledgement_calls == [{
+        "user_id": user_id,
+        "job_id": remote_job_id,
+        "recovery_hash": fb._read_cloud_deletion_job(
+            fb.account_deletion_gate.read_account_state(user_id)["job_id"]
+        )["recovery_hash"],
+    }]
+    assert not user_file.exists()
+    local_state = fb.account_deletion_gate.read_account_state(user_id)
+    assert local_state["status"] == "pending"
+    local_job_path = fb._cloud_deletion_job_path(local_state["job_id"])
+    assert not local_job_path.exists()
+    encrypted_path = desktop_vault.encrypted_path(local_job_path)
+    assert encrypted_path.is_file()
+    persisted = fb._read_cloud_deletion_job(local_state["job_id"])
+    assert persisted["local_status"] == "completed"
+    assert persisted["status"] == "ready"
+
+
+def test_storage_write_lease_blocks_deletion_without_removing_local_data(
+    account_client, monkeypatch, request,
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    monkeypatch.setattr(fb, "_supabase_deletion_config", lambda: {
+        "project_url": "https://example.supabase.co",
+        "publishable_key": "publishable-test-key",
+    })
+
+    async def edge_request(_config, _body, _token=None):
+        return 200, {"status": "storage_writes_pending"}
+
+    monkeypatch.setattr(fb, "_account_deletion_edge_request", edge_request)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.parent.mkdir(parents=True, exist_ok=True)
+    user_file.write_text(json.dumps({"id": user_id}), encoding="utf-8")
+
+    result = asyncio.run(fb._start_supabase_account_deletion(
+        {"id": user_id, "email": "supabase@example.com"},
+        Request({
+            "type": "http",
+            "headers": [(b"authorization", b"Bearer verified-token")],
+        }),
+        "correct-password",
+    ))
+
+    assert result["ok"] is False
+    assert result["status"] == "storage_writes_pending"
+    assert user_file.is_file()
+    state = fb.account_deletion_gate.read_account_state(user_id)
+    assert state["status"] == "needs_review"
+    assert fb._read_cloud_deletion_job(state["job_id"])["status"] == "storage_writes_pending"
+
+
+def test_billing_review_refusal_clears_unstarted_tombstone_and_keeps_account_data(
+    account_client, monkeypatch, request,
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    monkeypatch.setattr(fb, "_supabase_deletion_config", lambda: {
+        "project_url": "https://example.supabase.co",
+        "publishable_key": "publishable-test-key",
+    })
+
+    async def edge_request(_config, _body, _token=None):
+        return 200, {"status": "billing_review_required"}
+
+    monkeypatch.setattr(fb, "_account_deletion_edge_request", edge_request)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.parent.mkdir(parents=True, exist_ok=True)
+    user_file.write_text(json.dumps({"id": user_id}), encoding="utf-8")
+
+    result = asyncio.run(fb._start_supabase_account_deletion(
+        {"id": user_id, "email": "supabase@example.com"},
+        Request({
+            "type": "http",
+            "headers": [(b"authorization", b"Bearer verified-token")],
+        }),
+        "correct-password",
+    ))
+
+    assert result == {"ok": False, "job_id": None, "status": "billing_review_required"}
+    assert user_file.is_file()
+    assert fb.account_deletion_gate.read_account_state(user_id) is None
+    assert not list(Path("data/account_deletions").glob("cloud_deletion_*.json.fbenc"))
+
+
+def test_mfa_refusal_clears_precreated_recovery_state_without_deleting_data(
+    account_client, monkeypatch, request
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    monkeypatch.setattr(fb, "_supabase_deletion_config", lambda: {
+        "project_url": "https://example.supabase.co",
+        "publishable_key": "publishable-test-key",
+    })
+    monkeypatch.setattr(
+        fb,
+        "_account_deletion_edge_request",
+        lambda *args, **kwargs: asyncio.sleep(0, result=(409, {"status": "mfa_step_up_required"})),
+    )
+    with pytest.raises(fb.HTTPException) as error:
+        asyncio.run(fb._start_supabase_account_deletion(
+            {"id": user_id, "email": "supabase@example.com"},
+            Request({
+                "type": "http",
+                "headers": [(b"authorization", b"Bearer verified-token")],
+            }),
+            "correct-password",
+        ))
+
+    assert error.value.status_code == 409
+    assert fb.account_deletion_gate.read_account_state(user_id) is None
+    assert not list(Path("data/account_deletions").glob("cloud_deletion_*.json.fbenc"))
+
+
+def test_admin_deletion_status_never_exposes_recovery_capabilities(
+    account_client, monkeypatch, request
+):
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    job_id = "cloud_deletion_" + "e" * 32
+    token = "f" * 64
+    fb._save_cloud_deletion_job({
+        "id": job_id,
+        "user_id": "6a0d1258-0950-4bbb-a829-0d5718c47e9e",
+        "email": "private@example.invalid",
+        "recovery_token": token,
+        "recovery_hash": hashlib.sha256(token.encode()).hexdigest(),
+        "status": "processing",
+        "local_status": "completed",
+        "supabase_job_id": "7b1e2269-1961-4ccc-9b40-1e682d58f09f",
+        "created_at": "2027-01-01T00:00:00Z",
+    })
+    monkeypatch.setattr(fb, "_require_admin", lambda request: {"id": "admin"})
+
+    response = account_client.get(f"/admin/account-deletion/{job_id}")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result == {
+        "job_id": job_id,
+        "status": "processing",
+        "local_status": "completed",
+        "supabase_job_id": "7b1e2269-1961-4ccc-9b40-1e682d58f09f",
+        "created_at": "2027-01-01T00:00:00Z",
+        "completed_at": None,
+    }
+    assert "user_id" not in result
+    assert "email" not in result
+    assert "recovery_token" not in result
+    assert "recovery_hash" not in result
+
+
+def test_admin_local_review_resolution_requires_confirmation_and_rechecks_ownership(
+    account_client, monkeypatch, request
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    job_id = "cloud_deletion_" + "d" * 32
+    supabase_job_id = "7b1e2269-1961-4ccc-9b40-1e682d58f09f"
+    token = "f" * 64
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    monkeypatch.setattr(fb, "_require_admin", lambda request: {"id": "reviewer"})
+    monkeypatch.setattr(fb, "_supabase_deletion_config", lambda: {"project_url": "https://example.supabase.co"})
+    ownership_checks = []
+    monkeypatch.setattr(
+        fb, "_check_desktop_deletion_ownership",
+        lambda: ownership_checks.append("primary"),
+    )
+    monkeypatch.setattr(
+        fb, "_check_desktop_deletion_auxiliary_ownership",
+        lambda account_id: ownership_checks.append(("auxiliary", account_id)),
+    )
+    monkeypatch.setattr(
+        fb, "_delete_local_user_data",
+        lambda account_id, email: ownership_checks.append(("delete", account_id, email)),
+    )
+    audit = []
+    monkeypatch.setattr(
+        fb, "_append_audit_event",
+        lambda directory, event, payload: audit.append((event, payload)),
+    )
+    Path("data/users").mkdir(parents=True, exist_ok=True)
+    user_file = Path("data/users") / f"{user_id}.json"
+    user_file.write_text("{}", encoding="utf-8")
+    fb._save_cloud_deletion_job({
+        "id": job_id,
+        "user_id": user_id,
+        "email": "private@example.invalid",
+        "recovery_token": token,
+        "recovery_hash": hashlib.sha256(token.encode()).hexdigest(),
+        "status": "local_review_required",
+        "local_status": "needs_review",
+        "supabase_job_id": supabase_job_id,
+        "created_at": "2027-01-01T00:00:00Z",
+    })
+    fb.account_deletion_gate.write_account_state(user_id, job_id, "needs_review")
+    route = f"/admin/account-deletion/{job_id}/resolve-local-review"
+
+    missing_confirmation = account_client.post(route, json={})
+    assert missing_confirmation.status_code == 400
+    assert ownership_checks == []
+    assert user_file.is_file()
+
+    resolved = account_client.post(
+        route,
+        json={"confirmation": "REVIEWED LOCAL OWNERSHIP"},
+    )
+    assert resolved.status_code == 200
+    assert resolved.json() == {
+        "ok": True, "job_id": job_id, "status": "awaiting_remote_ack",
+    }
+    assert ownership_checks == [
+        "primary", ("auxiliary", user_id), ("delete", user_id, "private@example.invalid"),
+    ]
+    assert not user_file.exists()
+    assert fb.account_deletion_gate.read_account_state(user_id) == {
+        "job_id": job_id, "status": "pending",
+    }
+    job = fb._read_cloud_deletion_job(job_id)
+    assert job["local_status"] == "completed"
+    assert job["status"] == "awaiting_local"
+    assert audit == [(
+        "local_review_resolution_started",
+        {"job_id": job_id, "admin_id": "reviewer"},
+    )]
+
+
+def test_admin_local_review_resolution_stays_blocked_if_ownership_recheck_fails(
+    account_client, monkeypatch, request
+):
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    job_id = "cloud_deletion_" + "c" * 32
+    token = "e" * 64
+    desktop_vault._root = None
+    desktop_vault._master_key = None
+    desktop_vault._cloud_mode = False
+
+    def clear_vault():
+        desktop_vault._root = None
+        desktop_vault._master_key = None
+        desktop_vault._cloud_mode = False
+
+    request.addfinalizer(clear_vault)
+    desktop_vault.initialize_cloud(Path("data"), "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=")
+    monkeypatch.setattr(fb, "_require_admin", lambda request: {"id": "reviewer"})
+    monkeypatch.setattr(fb, "_supabase_deletion_config", lambda: {"project_url": "https://example.supabase.co"})
+    monkeypatch.setattr(
+        fb, "_check_desktop_deletion_ownership",
+        lambda: (_ for _ in ()).throw(RuntimeError("ownership mismatch")),
+    )
+    monkeypatch.setattr(fb, "_append_audit_event", lambda *args: None)
+    fb._save_cloud_deletion_job({
+        "id": job_id,
+        "user_id": user_id,
+        "email": "private@example.invalid",
+        "recovery_token": token,
+        "recovery_hash": hashlib.sha256(token.encode()).hexdigest(),
+        "status": "local_review_required",
+        "local_status": "needs_review",
+        "supabase_job_id": "7b1e2269-1961-4ccc-9b40-1e682d58f09f",
+        "created_at": "2027-01-01T00:00:00Z",
+    })
+    fb.account_deletion_gate.write_account_state(user_id, job_id, "needs_review")
+
+    response = account_client.post(
+        f"/admin/account-deletion/{job_id}/resolve-local-review",
+        json={"confirmation": "REVIEWED LOCAL OWNERSHIP"},
+    )
+
+    assert response.status_code == 409
+    assert fb.account_deletion_gate.read_account_state(user_id)["status"] == "needs_review"
+    assert fb._read_cloud_deletion_job(job_id)["local_status"] == "needs_review"

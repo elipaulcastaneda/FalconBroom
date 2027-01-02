@@ -52,15 +52,14 @@ def test_list_supabase_users_success(monkeypatch):
     assert isinstance(body.get('users'), list)
 
 
-def test_delete_supabase_user_success(monkeypatch):
-    async def fake_call(path, method='DELETE', json_body=None):
-        return make_fake_response(204, None)
+def test_direct_supabase_user_delete_is_disabled(monkeypatch):
+    async def fake_call(*args, **kwargs):
+        pytest.fail("Direct Auth deletion must not be attempted")
 
     monkeypatch.setattr(main, '_call_supabase_service_role', fake_call)
     client = TestClient(main.app)
     resp = client.post('/admin/supabase/user/delete', json={'user_id': 'u1'})
-    assert resp.status_code == 200
-    assert resp.json().get('ok') is True
+    assert resp.status_code == 503
 
 
 def test_admin_ip_allowlist_blocks(monkeypatch):
@@ -112,3 +111,19 @@ def test_supabase_rpc_missing_fn(monkeypatch):
     client = TestClient(main.app)
     resp = client.post('/admin/supabase/rpc', json={'params': {'x': 1}})
     assert resp.status_code == 400
+
+
+def test_account_deletion_rpcs_are_blocked_from_generic_admin_endpoint(monkeypatch):
+    async def fake_call(*args, **kwargs):
+        pytest.fail("Account-deletion RPC must not be attempted")
+
+    monkeypatch.setattr(main, '_call_supabase_service_role', fake_call)
+    client = TestClient(main.app)
+    resp = client.post(
+        '/admin/supabase/rpc',
+        json={
+            'function': 'falconbroom_delete_user_data',
+            'params': {'p_user_id': '00000000-0000-0000-0000-000000000001'},
+        },
+    )
+    assert resp.status_code == 403

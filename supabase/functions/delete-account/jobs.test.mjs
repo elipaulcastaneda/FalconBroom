@@ -23,10 +23,12 @@ function fake(overrides = {}) {
       calls.push(['password', user.id, password])
       return true
     },
-    hasMfa: async id => { calls.push(['mfa', id]); return false },
+    getVerifiedMfaFactorTypes: async id => { calls.push(['mfa', id]); return [] },
+    getAssuranceLevel: async token => { calls.push(['aal', token]); return { currentLevel: 'aal2' } },
     createJob: async (...args) => { calls.push(['create', ...args]); return { status: 'awaiting_local', job_id: jobId } },
     localComplete: async (...args) => { calls.push(['complete', ...args]); return true },
     getStatus: async (...args) => { calls.push(['status', ...args]); return { status: 'completed', job_id: jobId } },
+    findJob: async (...args) => { calls.push(['find', ...args]); return { status: 'awaiting_local', job_id: jobId, database_deleted: false } },
     logError: (...args) => calls.push(['log', ...args]),
     ...overrides,
   }
@@ -49,12 +51,19 @@ test('client cannot nominate a target account and oversized bodies are rejected'
   assert.deepEqual(deps.calls, [])
 })
 
-test('wrong password, MFA, and provider errors do not create or acknowledge jobs', async () => {
+test('wrong password, missing MFA step-up, unsupported MFA and provider errors fail closed', async () => {
+  const staleAssurance = {
+    currentLevel: 'aal2',
+    currentAuthenticationMethods: [{ method: 'totp', timestamp: 1 }],
+  }
   for (const [overrides, status] of [
     [{ verifyPassword: async () => false }, 401],
-    [{ hasMfa: async () => true }, 409],
-    [{ hasMfa: async () => { throw new Error('private data') } }, 503],
-    [{ hasMfa: async () => null }, 503],
+    [{ getVerifiedMfaFactorTypes: async () => ['totp'], getAssuranceLevel: async () => ({ currentLevel: 'aal1' }) }, 409],
+    [{ getVerifiedMfaFactorTypes: async () => ['totp'], getAssuranceLevel: async () => staleAssurance }, 409],
+    [{ getVerifiedMfaFactorTypes: async () => ['phone'] }, 409],
+    [{ getVerifiedMfaFactorTypes: async () => { throw new Error('private data') } }, 503],
+    [{ getVerifiedMfaFactorTypes: async () => null }, 503],
+    [{ getVerifiedMfaFactorTypes: async () => ['unknown'] }, 503],
   ]) {
     const deps = fake(overrides)
     const response = await handleDeletionJobRequest(request(base), deps)
@@ -64,21 +73,58 @@ test('wrong password, MFA, and provider errors do not create or acknowledge jobs
   }
 })
 
-test('shared or Storage data is reported without exposing provider fields', async () => {
-  for (const status of ['storage_review_required', 'shared_data_review_required', 'recovery_review_required']) {
+test('a verified, recent TOTP step-up permits job creation after password verification', async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000)
+  const deps = fake({
+    getVerifiedMfaFactorTypes: async id => { deps.calls.push(['mfa', id]); return ['totp'] },
+    getAssuranceLevel: async token => {
+      deps.calls.push(['aal', token])
+      return {
+        currentLevel: 'aal2',
+        currentAuthenticationMethods: [{ method: 'mfa/totp', timestamp: nowSeconds }],
+      }
+    },
+  })
+  const response = await handleDeletionJobRequest(request(base), deps)
+  assert.equal(response.status, 200)
+  assert.ok(deps.calls.some(call => call[0] === 'create'))
+  assert.ok(deps.calls.some(call => call[0] === 'aal' && call[1] === 'access'))
+})
+
+test('a verified, recent WebAuthn step-up permits job creation', async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000)
+  const deps = fake({
+    getVerifiedMfaFactorTypes: async () => ['webauthn'],
+    getAssuranceLevel: async () => ({
+      currentLevel: 'aal2',
+      currentAuthenticationMethods: [{ method: 'mfa/webauthn', timestamp: nowSeconds }],
+    }),
+  })
+  const response = await handleDeletionJobRequest(request(base), deps)
+  assert.equal(response.status, 200)
+  assert.ok(deps.calls.some(call => call[0] === 'create'))
+})
+
+test('shared or Storage blockers are reported without exposing provider fields', async () => {
+  for (const status of [
+    'storage_review_required', 'storage_writes_pending',
+    'shared_data_review_required', 'recovery_review_required',
+    'billing_review_required',
+  ]) {
     const deps = fake({ createJob: async () => ({ status, private_detail: 'do not expose' }) })
     const response = await handleDeletionJobRequest(request(base), deps)
     assert.deepEqual(await response.json(), { status })
   }
 })
 
-test('local acknowledgement is scoped to the verified user and a valid job', async () => {
+test('client cannot acknowledge local cleanup through the public job route', async () => {
   const deps = fake()
-  const result = await handleDeletionJobRequest(request({ ...base, action: 'local_complete', job_id: jobId }), deps)
-  assert.deepEqual(await result.json(), { status: 'accepted', job_id: jobId })
-  assert.deepEqual(deps.calls.at(-1), ['complete', userId, jobId, tokenHash])
-  const rejected = fake({ localComplete: async () => false })
-  assert.equal((await handleDeletionJobRequest(request({ ...base, action: 'local_complete', job_id: jobId }), rejected)).status, 404)
+  const response = await handleDeletionJobRequest(
+    request({ ...base, action: 'local_complete', job_id: jobId }),
+    deps,
+  )
+  assert.equal(response.status, 400)
+  assert.ok(!deps.calls.some(call => call[0] === 'complete'))
 })
 
 test('status uses the recovery capability after the Auth session no longer exists', async () => {
@@ -90,14 +136,37 @@ test('status uses the recovery capability after the Auth session no longer exist
   assert.equal((await handleDeletionJobRequest(request({ action: 'status', job_id: jobId, recovery_token: token }), missing)).status, 404)
 })
 
-test('invalid MFA results fail closed and unverified factors do not require MFA', async () => {
-  let factors = [{ status: 'unverified' }]
+test('ambiguous start recovery finds a job using only its high-entropy recovery capability', async () => {
+  const deps = fake()
+  const response = await handleDeletionJobRequest(
+    request({ action: 'find', user_id: userId, recovery_token: token }),
+    deps,
+  )
+  assert.deepEqual(await response.json(), {
+    job_id: jobId,
+    status: 'awaiting_local',
+    database_deleted: false,
+  })
+  assert.deepEqual(deps.calls, [['find', userId, tokenHash]])
+
+  const missing = fake({ findJob: async () => null })
+  assert.equal(
+    (await handleDeletionJobRequest(
+      request({ action: 'find', user_id: userId, recovery_token: token }),
+      missing,
+    )).status,
+    404,
+  )
+})
+
+test('MFA adapter returns verified factor types and fails closed on invalid results', async () => {
+  let factors = [{ factor_type: 'totp', status: 'unverified' }]
   const deps = deletionJobDependencies({}, {
     auth: { admin: { mfa: { listFactors: async () => ({ data: { factors }, error: null }) } } },
   })
-  assert.equal(await deps.hasMfa(userId), false)
+  assert.deepEqual(await deps.getVerifiedMfaFactorTypes(userId), [])
+  factors = [{ factor_type: 'totp', status: 'verified' }]
+  assert.deepEqual(await deps.getVerifiedMfaFactorTypes(userId), ['totp'])
   factors = [{ status: 'verified' }]
-  assert.equal(await deps.hasMfa(userId), true)
-  factors = [{}]
-  await assert.rejects(deps.hasMfa(userId), /MFA lookup failed/)
+  await assert.rejects(deps.getVerifiedMfaFactorTypes(userId), /MFA lookup failed/)
 })

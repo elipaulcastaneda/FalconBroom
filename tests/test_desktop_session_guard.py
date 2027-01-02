@@ -59,7 +59,7 @@ def test_missing_vault_key_reports_health_and_blocks_other_routes(monkeypatch, t
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == "http://tauri.localhost"
     monkeypatch.setattr(fb, "TEAM_FEATURES_ENABLED", True)
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: {"id": "test"})
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: {"id": "test"})
     with pytest.raises(WebSocketDisconnect):
         with client.websocket_connect("/ws/shared?token=test"):
             pytest.fail("WebSocket should be blocked while the vault key is missing")
@@ -119,7 +119,7 @@ def test_desktop_supabase_deletion_fails_before_deleting_local_data(monkeypatch,
     monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "1")
     monkeypatch.setenv("FALCONBROOM_DESKTOP_SECRET", "a" * 64)
     user = {"id": "6a0d1258-0950-4bbb-a829-0d5718c47e9e", "auth_provider": "supabase"}
-    monkeypatch.setattr(fb, "_get_user_from_token", lambda token: user)
+    monkeypatch.setattr(fb, "_get_user_from_token", lambda token, *args, **kwargs: user)
     result = TestClient(fb.app).post(
         "/account/delete",
         headers={"X-FalconBroom-Desktop-Token": "a" * 64, "Authorization": "Bearer test"},

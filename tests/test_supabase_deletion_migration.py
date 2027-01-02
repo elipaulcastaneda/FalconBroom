@@ -27,7 +27,7 @@ CREATE TABLE auth.users (id uuid PRIMARY KEY);
 CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql AS
   'SELECT NULLIF(current_setting(''request.jwt.claim.sub'', true), '''')::uuid';
 CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql AS 'SELECT NULL::text';
-CREATE TABLE storage.buckets (id text PRIMARY KEY);
+CREATE TABLE storage.buckets (id text PRIMARY KEY, public boolean NOT NULL DEFAULT false);
 CREATE TABLE storage.objects (bucket_id text, name text, owner_id text);
 """
 
@@ -531,6 +531,195 @@ BEGIN
 END $$;
 """
 
+DELETION_RECOVERY_CHECKS = """
+DO $$
+BEGIN
+  IF NOT has_function_privilege('service_role',
+       'public.falconbroom_renew_deletion_job(uuid,uuid)', 'EXECUTE')
+     OR NOT has_function_privilege('service_role',
+       'public.falconbroom_resume_deletion_job(uuid,text)', 'EXECUTE')
+     OR NOT has_function_privilege('service_role',
+       'public.falconbroom_find_deletion_job(uuid,text)', 'EXECUTE')
+     OR has_function_privilege('authenticated',
+       'public.falconbroom_resume_deletion_job(uuid,text)', 'EXECUTE')
+     OR has_function_privilege('anon',
+       'public.falconbroom_find_deletion_job(uuid,text)', 'EXECUTE')
+     OR has_function_privilege('service_role',
+       'public.falconbroom_atomic_no_storage_deletion(uuid,uuid)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'deletion recovery privileges incorrect';
+  END IF;
+  IF public.falconbroom_find_deletion_job(
+       '00000000-0000-0000-0000-000000000001', repeat('f', 64)) IS NOT NULL
+     OR public.falconbroom_resume_deletion_job(
+       '00000000-0000-0000-0000-000000000001', repeat('f', 64)) <> 'not_found' THEN
+    RAISE EXCEPTION 'recovery operations accepted an unknown job';
+  END IF;
+END $$;
+"""
+
+DELETION_RETENTION_CHECKS = """
+INSERT INTO auth.users (id) VALUES
+  ('00000000-0000-0000-0000-000000000003'),
+  ('00000000-0000-0000-0000-000000000004'),
+  ('00000000-0000-0000-0000-000000000005');
+INSERT INTO public.falconbroom_deletion_reservations (user_id, created_at) VALUES
+  ('00000000-0000-0000-0000-000000000003', now() - interval '40 days'),
+  ('00000000-0000-0000-0000-000000000004', now() - interval '40 days'),
+  ('00000000-0000-0000-0000-000000000005', now() - interval '40 days');
+INSERT INTO public.falconbroom_deletion_jobs
+  (id, user_id, recovery_hash, status, updated_at)
+VALUES
+  ('30000000-0000-0000-0000-000000000003',
+   '00000000-0000-0000-0000-000000000003', repeat('a', 64),
+   'completed', now() - interval '31 days'),
+  ('30000000-0000-0000-0000-000000000004',
+   '00000000-0000-0000-0000-000000000004', repeat('b', 64),
+   'completed', now() - interval '31 days'),
+  ('30000000-0000-0000-0000-000000000005',
+   '00000000-0000-0000-0000-000000000005', repeat('c', 64),
+   'completed', now() - interval '1 day');
+DELETE FROM auth.users WHERE id = '00000000-0000-0000-0000-000000000003';
+DO $$
+BEGIN
+  IF public.falconbroom_purge_completed_deletion_jobs() <> 1 THEN
+    RAISE EXCEPTION 'retention did not purge exactly the expired deleted account';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.falconbroom_deletion_jobs
+             WHERE user_id = '00000000-0000-0000-0000-000000000003')
+     OR EXISTS (SELECT 1 FROM public.falconbroom_deletion_reservations
+                WHERE user_id = '00000000-0000-0000-0000-000000000003') THEN
+    RAISE EXCEPTION 'expired job or reservation was retained';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.falconbroom_deletion_jobs
+                 WHERE user_id = '00000000-0000-0000-0000-000000000004')
+     OR NOT EXISTS (SELECT 1 FROM public.falconbroom_deletion_reservations
+                    WHERE user_id = '00000000-0000-0000-0000-000000000004')
+     OR NOT EXISTS (SELECT 1 FROM public.falconbroom_deletion_jobs
+                    WHERE user_id = '00000000-0000-0000-0000-000000000005') THEN
+    RAISE EXCEPTION 'retention removed a live-account or recent job';
+  END IF;
+  IF NOT has_function_privilege('service_role',
+       'public.falconbroom_purge_completed_deletion_jobs()', 'EXECUTE')
+     OR has_function_privilege('anon',
+       'public.falconbroom_purge_completed_deletion_jobs()', 'EXECUTE')
+     OR has_function_privilege('authenticated',
+       'public.falconbroom_purge_completed_deletion_jobs()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'deletion retention privileges incorrect';
+  END IF;
+END $$;
+"""
+
+BILLING_CHECKS = """
+DELETE FROM public.falconbroom_deletion_jobs;
+DELETE FROM public.falconbroom_deletion_reservations;
+DELETE FROM storage.objects;
+DELETE FROM public.explanations;
+DELETE FROM public.uploads;
+DELETE FROM public.team_members;
+DELETE FROM public.teams;
+
+INSERT INTO public.falconbroom_billing_providers (provider, enabled)
+VALUES ('mock', true);
+
+DO $$
+DECLARE
+  result jsonb;
+  job_id uuid;
+  worker_lease_id uuid := '30000000-0000-4000-8000-000000000001';
+BEGIN
+  IF public.falconbroom_billing_deletion_status('00000000-0000-0000-0000-000000000001')
+      <> 'billing_review_required' THEN
+    RAISE EXCEPTION 'enabled provider without an authoritative check must block deletion';
+  END IF;
+  result := public.falconbroom_create_deletion_job_guarded(
+    '00000000-0000-0000-0000-000000000001', repeat('a', 64));
+  IF result->>'status' <> 'billing_review_required'
+     OR EXISTS (SELECT 1 FROM public.falconbroom_deletion_jobs)
+     OR EXISTS (SELECT 1 FROM public.falconbroom_deletion_reservations) THEN
+    RAISE EXCEPTION 'billing review must not create a deletion job or reservation';
+  END IF;
+
+  IF public.falconbroom_record_billing_account_check(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'clear') <> 'clear'
+     OR public.falconbroom_billing_deletion_status(
+      '00000000-0000-0000-0000-000000000001') <> 'ready' THEN
+    RAISE EXCEPTION 'a recent authoritative clear check should permit deletion';
+  END IF;
+  UPDATE public.falconbroom_billing_account_checks
+  SET checked_at = clock_timestamp() - interval '16 minutes'
+  WHERE user_id = '00000000-0000-0000-0000-000000000001' AND provider = 'mock';
+  IF public.falconbroom_billing_deletion_status(
+      '00000000-0000-0000-0000-000000000001') <> 'billing_review_required'
+     OR public.falconbroom_record_billing_account_check(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'clear') <> 'clear' THEN
+    RAISE EXCEPTION 'stale billing checks must block deletion until refreshed';
+  END IF;
+
+  IF public.falconbroom_upsert_billing_subscription(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'sub-1', 'cus-1',
+      'active', false, NULL) <> 'updated'
+     OR public.falconbroom_record_billing_account_check(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'clear') <> 'review_required'
+     OR public.falconbroom_billing_deletion_status(
+      '00000000-0000-0000-0000-000000000001') <> 'billing_review_required' THEN
+    RAISE EXCEPTION 'an active subscription must block account deletion';
+  END IF;
+  result := public.falconbroom_create_deletion_job_guarded(
+    '00000000-0000-0000-0000-000000000001', repeat('a', 64));
+  IF result->>'status' <> 'billing_review_required' THEN
+    RAISE EXCEPTION 'active subscription created a deletion job';
+  END IF;
+
+  IF public.falconbroom_upsert_billing_subscription(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'sub-1', 'cus-1',
+      'cancelled', false, NULL) <> 'updated'
+     OR public.falconbroom_record_billing_account_check(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'clear') <> 'clear' THEN
+    RAISE EXCEPTION 'terminal subscription sync did not clear billing review';
+  END IF;
+  result := public.falconbroom_create_deletion_job_guarded(
+    '00000000-0000-0000-0000-000000000001', repeat('a', 64));
+  IF result->>'status' <> 'awaiting_local' THEN
+    RAISE EXCEPTION 'verified cancellation did not permit deletion start: %', result;
+  END IF;
+  job_id := (result->>'job_id')::uuid;
+
+  IF public.falconbroom_upsert_billing_subscription(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'sub-2', 'cus-1',
+      'active', false, NULL) <> 'deletion_pending'
+     OR public.falconbroom_record_billing_account_check(
+      '00000000-0000-0000-0000-000000000001', 'mock', 'clear') <> 'deletion_pending' THEN
+    RAISE EXCEPTION 'billing state changed after deletion reservation';
+  END IF;
+
+  UPDATE public.falconbroom_deletion_jobs
+  SET status = 'processing', lease_id = worker_lease_id,
+      lease_until = clock_timestamp() + interval '5 minutes', database_deleted = true
+  WHERE id = job_id;
+  IF public.falconbroom_clear_terminal_billing_records(job_id, worker_lease_id) <> 'completed'
+     OR EXISTS (SELECT 1 FROM public.falconbroom_billing_subscriptions)
+     OR EXISTS (SELECT 1 FROM public.falconbroom_billing_account_checks)
+     OR public.falconbroom_billing_deletion_before_auth(job_id, worker_lease_id)
+       <> 'ready_for_auth' THEN
+    RAISE EXCEPTION 'terminal billing metadata was not cleared before Auth deletion';
+  END IF;
+  IF has_function_privilege(
+      'authenticated',
+      'public.falconbroom_create_deletion_job_guarded(uuid,text)', 'EXECUTE')
+     OR NOT has_function_privilege(
+      'service_role',
+      'public.falconbroom_create_deletion_job_guarded(uuid,text)', 'EXECUTE')
+     OR has_table_privilege(
+      'service_role', 'public.falconbroom_billing_subscriptions', 'SELECT') THEN
+    RAISE EXCEPTION 'billing lifecycle privileges are unsafe';
+  END IF;
+  DELETE FROM public.falconbroom_deletion_jobs WHERE id = job_id;
+  DELETE FROM public.falconbroom_deletion_reservations
+  WHERE user_id = '00000000-0000-0000-0000-000000000001';
+END $$;
+DELETE FROM public.falconbroom_billing_providers WHERE provider = 'mock';
+"""
+
 SCHEDULER_SETUP = """
 CREATE SCHEMA cron;
 CREATE SCHEMA net;
@@ -610,6 +799,71 @@ END $$;
 """
 
 
+def test_auth_last_recovery_migration_keeps_auth_deletion_out_of_sql():
+    migration = (
+        ROOT / "supabase" / "migrations"
+        / "0009_deletion_recovery_and_auth_last.sql"
+    ).read_text(encoding="utf-8").lower()
+    assert "create or replace function public.falconbroom_renew_deletion_job" in migration
+    assert "create or replace function public.falconbroom_resume_deletion_job" in migration
+    assert "create or replace function public.falconbroom_find_deletion_job" in migration
+    assert "grant execute on function public.falconbroom_renew_deletion_job" in migration
+    assert "grant execute on function public.falconbroom_resume_deletion_job" in migration
+    assert "grant execute on function public.falconbroom_find_deletion_job" in migration
+    assert "delete from auth.users" not in migration
+
+
+def test_deletion_retention_migration_is_worker_only_and_keeps_30_days():
+    migration = (
+        ROOT / "supabase" / "migrations"
+        / "0010_deletion_metadata_retention.sql"
+    ).read_text(encoding="utf-8").lower()
+    assert "create or replace function public.falconbroom_purge_completed_deletion_jobs" in migration
+    assert "interval '30 days'" in migration
+    assert "status = 'completed'" in migration
+    assert "grant execute on function public.falconbroom_purge_completed_deletion_jobs()" in migration
+    assert "from public, anon, authenticated" in migration
+    assert "from auth.users" in migration
+    assert "from public.teams" in migration
+    assert "from public.team_members" in migration
+    assert "from public.uploads" in migration
+    assert "from public.explanations" in migration
+
+
+def test_managed_storage_migration_requires_registered_leases_and_fixed_bucket():
+    migration = (
+        ROOT / "supabase" / "migrations"
+        / "0011_managed_account_storage.sql"
+    ).read_text(encoding="utf-8").lower()
+    assert "falconbroom_account_storage_objects" in migration
+    assert "falconbroom_account_storage_write_leases" in migration
+    assert "bucket_id = 'falconbroom-account-data'" in migration
+    assert "create or replace function public.falconbroom_begin_account_storage_write" in migration
+    assert "create or replace function public.falconbroom_list_deletion_storage_objects" in migration
+    assert "create or replace function public.falconbroom_forget_deletion_storage_object" in migration
+    assert "create or replace function public.falconbroom_review_account_storage_write" in migration
+    assert "storage_writes_pending" in migration
+    assert "grant execute on function public.falconbroom_review_account_storage_write(uuid)" in migration
+    assert "to postgres" in migration
+    assert "from public, anon, authenticated, service_role" in migration
+
+
+def test_billing_lifecycle_migration_is_provider_neutral_and_service_role_only():
+    migration = (
+        ROOT / "supabase" / "migrations"
+        / "0012_billing_deletion_lifecycle.sql"
+    ).read_text(encoding="utf-8").lower()
+    assert "create table public.falconbroom_billing_providers" in migration
+    assert "create table public.falconbroom_billing_subscriptions" in migration
+    assert "create table public.falconbroom_billing_account_checks" in migration
+    assert "create trigger falconbroom_billing_provider_configuration_guard" in migration
+    assert "interval '15 minutes'" in migration
+    assert "create or replace function public.falconbroom_create_deletion_job_guarded" in migration
+    assert "create or replace function public.falconbroom_clear_terminal_billing_records" in migration
+    assert "create or replace function public.falconbroom_billing_deletion_before_auth" in migration
+    assert "payment credentials or card data" in migration
+
+
 @pytest.mark.skipif(not DSN, reason="Disposable PostgreSQL test database not configured")
 def test_account_deletion_migration_blocks_shared_data(tmp_path):
     parsed = urlparse(DSN)
@@ -623,6 +877,9 @@ def test_account_deletion_migration_blocks_shared_data(tmp_path):
     reservation_checks = tmp_path / "reservation_checks.sql"
     reserved_deletion_checks = tmp_path / "reserved_deletion_checks.sql"
     deletion_job_checks = tmp_path / "deletion_job_checks.sql"
+    deletion_recovery_checks = tmp_path / "deletion_recovery_checks.sql"
+    deletion_retention_checks = tmp_path / "deletion_retention_checks.sql"
+    billing_checks = tmp_path / "billing_checks.sql"
     scheduler_setup = tmp_path / "scheduler_setup.sql"
     scheduler_checks = tmp_path / "scheduler_checks.sql"
     setup.write_text(SETUP, encoding="utf-8")
@@ -630,6 +887,9 @@ def test_account_deletion_migration_blocks_shared_data(tmp_path):
     reservation_checks.write_text(RESERVATION_CHECKS, encoding="utf-8")
     reserved_deletion_checks.write_text(RESERVED_DELETION_CHECKS, encoding="utf-8")
     deletion_job_checks.write_text(DELETION_JOB_CHECKS, encoding="utf-8")
+    deletion_recovery_checks.write_text(DELETION_RECOVERY_CHECKS, encoding="utf-8")
+    deletion_retention_checks.write_text(DELETION_RETENTION_CHECKS, encoding="utf-8")
+    billing_checks.write_text(BILLING_CHECKS, encoding="utf-8")
     scheduler_setup.write_text(SCHEDULER_SETUP, encoding="utf-8")
     scheduler_checks.write_text(SCHEDULER_CHECKS, encoding="utf-8")
     result = subprocess.run(
@@ -649,6 +909,13 @@ def test_account_deletion_migration_blocks_shared_data(tmp_path):
             "-f", str(ROOT / "supabase" / "migrations" / "0007_deletion_jobs.sql"),
             "-f", str(deletion_job_checks),
             "-f", str(ROOT / "supabase" / "migrations" / "0008_atomic_no_storage_deletion.sql"),
+            "-f", str(ROOT / "supabase" / "migrations" / "0009_deletion_recovery_and_auth_last.sql"),
+            "-f", str(deletion_recovery_checks),
+            "-f", str(ROOT / "supabase" / "migrations" / "0010_deletion_metadata_retention.sql"),
+            "-f", str(deletion_retention_checks),
+            "-f", str(ROOT / "supabase" / "migrations" / "0011_managed_account_storage.sql"),
+            "-f", str(ROOT / "supabase" / "migrations" / "0012_billing_deletion_lifecycle.sql"),
+            "-f", str(billing_checks),
             "-f", str(scheduler_setup),
             "-f", str(ROOT / "supabase" / "test-project" / "schedule-deletion-worker.sql"),
             "-f", str(scheduler_checks),
@@ -761,6 +1028,10 @@ def test_reservations_serialize_concurrent_application_writes():
             "0003_deletion_storage_review.sql", "0004_deletion_reservations.sql",
             "0005_reservation_recheck.sql", "0006_reserved_data_deletion.sql",
             "0007_deletion_jobs.sql", "0008_atomic_no_storage_deletion.sql",
+            "0009_deletion_recovery_and_auth_last.sql",
+            "0010_deletion_metadata_retention.sql",
+            "0011_managed_account_storage.sql",
+            "0012_billing_deletion_lifecycle.sql",
         )
     ]
     run(SETUP)

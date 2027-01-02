@@ -20,15 +20,30 @@ import { createAccountWorkflowStore } from './accountWorkflowStore.mjs'
 import { bindAccountFetch } from './accountBoundFetch.mjs'
 import { isDesktop } from './credentialStorage'
 import { shouldNotifyWorkflow } from './workflowNotifications.mjs'
-import { isDeletionTestProject, isDeletionTestEnabled, testDeletionPublishableKey, passwordRecoveryTracker } from './supabaseClient'
+import { isDeletionTestProject, isDeletionTestEnabled, isAccountDeletionUiEnabled, testDeletionPublishableKey, passwordRecoveryTracker } from './supabaseClient'
 import { checkCoordinatedTestDeletion, hasPendingBrowserDeletion, startCoordinatedTestDeletion, testWorkflowKey, writeCoordinatedWorkflowData } from './testDeletionBrowserReview.mjs'
 import { browserWorkflowStorageKey } from './workflowStorageKeys.mjs'
 import { authRedirectUrl } from './authRedirect.mjs'
+import {
+  completeDeletionMfaStepUp,
+  listDeletionMfaFactors,
+  registerDeletionWebAuthnFactor,
+} from './accountDeletionMfa.mjs'
 import privacyNotice from '../../docs/customer-privacy-notice-draft.md?raw'
 import AccountVaultBackup from './components/AccountVaultBackup'
 
 function BetaDataNotice() {
   return <p>Beta: use synthetic or non-sensitive data. Do not upload sensitive data or data belonging to other people or organizations until FalconBroom's safeguards have been assessed.</p>
+}
+
+function deletionWebAuthnConfig() {
+  const configuredOrigins = import.meta.env.VITE_SUPABASE_WEBAUTHN_RP_ORIGINS
+  return {
+    rpId: import.meta.env.VITE_SUPABASE_WEBAUTHN_RP_ID || window.location.hostname,
+    rpOrigins: configuredOrigins
+      ? configuredOrigins.split(',').map(origin => origin.trim()).filter(Boolean)
+      : [window.location.origin],
+  }
 }
 
 function EncryptedExportOptions({ enabled, setEnabled, password, setPassword, confirmation, setConfirmation, webMode = false }) {
@@ -809,6 +824,13 @@ export default function App({ accountId }) {
   const [newMemberEmail, setNewMemberEmail] = useState('')
   const [deletePassword, setDeletePassword] = useState('')
   const [deleteConfirmTextLocal, setDeleteConfirmTextLocal] = useState('')
+  const [deleteMfaCode, setDeleteMfaCode] = useState('')
+  const [deleteMfaFactors, setDeleteMfaFactors] = useState([])
+  const [deleteMfaUnsupported, setDeleteMfaUnsupported] = useState(false)
+  const [deleteMfaFactorsLoaded, setDeleteMfaFactorsLoaded] = useState(false)
+  const [deleteMfaFactorId, setDeleteMfaFactorId] = useState('')
+  const [deleteMfaFactorType, setDeleteMfaFactorType] = useState('')
+  const [deleteWebAuthnName, setDeleteWebAuthnName] = useState('FalconBroom security key')
   const [workspaceDeleteConfirmation, setWorkspaceDeleteConfirmation] = useState('')
   const [inspectionProtectionConfirmation, setInspectionProtectionConfirmation] = useState('')
   const [consentProtectionConfirmation, setConsentProtectionConfirmation] = useState('')
@@ -2060,6 +2082,29 @@ export default function App({ accountId }) {
         addToast('Test account deletion is not enabled in this build.', 'warn')
         return
       }
+      if (!isDesktop && !isDeletionTestEnabled && accountUser?.auth_provider === 'supabase') {
+        const supabase = (await import('./supabaseClient')).default
+        const inventory = await listDeletionMfaFactors(supabase.auth)
+        const factors = [...inventory.totp, ...inventory.webauthn]
+        setDeleteMfaFactors(factors)
+        setDeleteMfaUnsupported(inventory.unsupported)
+        setDeleteMfaFactorsLoaded(true)
+        if (factors.length || inventory.unsupported) {
+          const selected = factors.find(factor => factor.id === deleteMfaFactorId) ||
+            (factors.length === 1 ? factors[0] : null)
+          const session = await completeDeletionMfaStepUp(
+            supabase.auth,
+            selected?.id || '',
+            selected?.type || '',
+            deleteMfaCode,
+            deletionWebAuthnConfig(),
+          )
+          if (session) {
+            await saveToken(session.access_token)
+            if (session.refresh_token) await tokenStore.setRefresh(session.refresh_token)
+          }
+        }
+      }
       const payload = { password: deletePassword, confirm_text: deleteConfirmTextLocal }
       if (isDeletionTestEnabled) {
         if (!workflowOwner || workflowOwner !== workflowAccount.current) throw new Error('Test account changed; restart the app')
@@ -2074,6 +2119,13 @@ export default function App({ accountId }) {
       const result = isDeletionTestEnabled
         ? await startCoordinatedTestDeletion(window.localStorage, navigator.locks, workflowOwner, fetchTestDeletionStatus, start)
         : await start()
+      if (!isDeletionTestProject && result.ok === false) {
+        const reason = result.status === 'billing_review_required'
+          ? 'billing status needs review. Resolve any subscription with its provider, then retry.'
+          : `${result.status || 'review required'}. No further local cleanup was performed.`
+        addToast(`Deletion paused: ${reason}`, 'warn', 9000)
+        return
+      }
       if (isDeletionTestProject && !result.ok) {
         addToast(`Deletion paused: ${result.status}. No further local cleanup was performed.`, 'warn', 9000)
         return
@@ -2083,6 +2135,8 @@ export default function App({ accountId }) {
         await refreshTestDeletions()
       } else if (result.status === 'completed') {
         addToast('Account and associated app data deleted', 'success')
+      } else if (result.status === 'ready' || result.status === 'processing') {
+        addToast(`Account deletion is queued for secure processing. Reference: ${result.job_id || 'contact support'}.`, 'info', 9000)
       } else {
         addToast(`Deletion needs attention. Contact support with job ${result.job_id}.`, 'warn', 9000)
       }
@@ -2090,6 +2144,7 @@ export default function App({ accountId }) {
       await doLogout()
     } catch (e) { addToast('Delete error: ' + e.message, 'error') }
     finally {
+      setDeleteMfaCode('')
       if (isDeletionTestEnabled) {
         try { setBrowserDeletionPending(hasPendingBrowserDeletion(window.localStorage)) }
         catch { setBrowserDeletionPending(true) }
@@ -5201,7 +5256,7 @@ export default function App({ accountId }) {
                       </div>
                       <div style={{marginTop:12,borderTop:'1px dashed rgba(255,255,255,0.04)',paddingTop:12}}>
                         <h5 style={{margin:0}}>Danger zone</h5>
-                        {isDesktop && !isDeletionTestEnabled && <p>Automated Supabase account and cloud-data deletion is coming soon and is not available in this beta. Contact the privacy address in the notice for assistance. Clearing the local workspace does not delete your account.</p>}
+                        {!isDeletionTestEnabled && (isDesktop || (accountUser?.auth_provider === 'supabase' && !isAccountDeletionUiEnabled)) && <p>Automated Supabase account and cloud-data deletion is paused because the coordinated service has not passed hosted production verification. No data will be removed by the in-app deletion flow. Contact the privacy address in the notice for manual review.</p>}
                         <div style={{marginTop:8}}>
                           <label style={{display:'flex',flexDirection:'column',gap:6}}>
                             <span style={{fontSize:12,color:'var(--muted)'}}>Confirm password</span>
@@ -5211,8 +5266,85 @@ export default function App({ accountId }) {
                             <span style={{fontSize:12,color:'var(--muted)'}}>Type exactly: DELETE MY ACCOUNT</span>
                             <input value={deleteConfirmTextLocal} onChange={(e)=>setDeleteConfirmTextLocal(e.target.value)} />
                           </label>
+                          {!isDesktop && !isDeletionTestEnabled && accountUser?.auth_provider === 'supabase' && <div style={{marginTop:8}}>
+                            <button type="button" onClick={async () => {
+                              try {
+                                const supabase = (await import('./supabaseClient')).default
+                                const factors = await listDeletionMfaFactors(supabase.auth)
+                                const available = [...factors.totp, ...factors.webauthn]
+                                setDeleteMfaFactors(available)
+                                setDeleteMfaUnsupported(factors.unsupported)
+                                setDeleteMfaFactorsLoaded(true)
+                                if (available.length === 1) {
+                                  setDeleteMfaFactorId(available[0].id)
+                                  setDeleteMfaFactorType(available[0].type)
+                                } else if (!available.some(factor => factor.id === deleteMfaFactorId)) {
+                                  setDeleteMfaFactorId('')
+                                  setDeleteMfaFactorType('')
+                                }
+                              } catch (error) {
+                                addToast(error.message, 'error')
+                              }
+                            }}>Load MFA options</button>
+                            <label style={{display:'flex',flexDirection:'column',gap:6,marginTop:8}}>
+                              <span style={{fontSize:12,color:'var(--muted)'}}>Security-key name</span>
+                              <input value={deleteWebAuthnName} maxLength={100}
+                                onChange={event => setDeleteWebAuthnName(event.target.value)} />
+                            </label>
+                            <button type="button" onClick={async () => {
+                              try {
+                                const supabase = (await import('./supabaseClient')).default
+                                const session = await registerDeletionWebAuthnFactor(
+                                  supabase.auth, deleteWebAuthnName, deletionWebAuthnConfig(),
+                                )
+                                await saveToken(session.access_token)
+                                if (session.refresh_token) await tokenStore.setRefresh(session.refresh_token)
+                                const factors = await listDeletionMfaFactors(supabase.auth)
+                                const available = [...factors.totp, ...factors.webauthn]
+                                setDeleteMfaFactors(available)
+                                setDeleteMfaUnsupported(factors.unsupported)
+                                setDeleteMfaFactorsLoaded(true)
+                                const registered = factors.webauthn.find(item => item.label === deleteWebAuthnName.trim())
+                                if (registered) {
+                                  setDeleteMfaFactorId(registered.id)
+                                  setDeleteMfaFactorType(registered.type)
+                                }
+                                addToast('WebAuthn security key registered for account step-up.', 'success')
+                              } catch (error) {
+                                addToast(error.message, 'error')
+                              }
+                            }}>Register WebAuthn security key/passkey</button>
+                            {deleteMfaFactorsLoaded && deleteMfaFactors.length > 0 && <>
+                              <label style={{display:'flex',flexDirection:'column',gap:6,marginTop:8}}>
+                                <span style={{fontSize:12,color:'var(--muted)'}}>Verified MFA factor</span>
+                                <select value={deleteMfaFactorId} onChange={event => {
+                                  const factor = deleteMfaFactors.find(item => item.id === event.target.value)
+                                  setDeleteMfaFactorId(event.target.value)
+                                  setDeleteMfaFactorType(factor?.type || '')
+                                }}>
+                                  <option value="">Choose an MFA factor</option>
+                                  {deleteMfaFactors.map(factor => <option key={factor.id} value={factor.id}>
+                                    {factor.type === 'webauthn' ? 'WebAuthn: ' : 'TOTP: '}{factor.label}
+                                  </option>)}
+                                </select>
+                              </label>
+                              {deleteMfaFactorType === 'totp' && <label style={{display:'flex',flexDirection:'column',gap:6,marginTop:8}}>
+                                <span style={{fontSize:12,color:'var(--muted)'}}>Six-digit authenticator code</span>
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  autoComplete="one-time-code"
+                                  maxLength={6}
+                                  value={deleteMfaCode}
+                                  onChange={event => setDeleteMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
+                                />
+                              </label>}
+                            </>}
+                            {deleteMfaFactorsLoaded && deleteMfaUnsupported && <p>Automated deletion requires a verified TOTP or WebAuthn factor. Other MFA methods require support review.</p>}
+                            <p>WebAuthn MFA is experimental in the installed Supabase Auth SDK and must be enabled and tested in your Supabase project. It uses the browser’s built-in authenticator; no separate provider account is used.</p>
+                          </div>}
                           <div style={{marginTop:8}}>
-                            <button onClick={doAccountDelete} style={{background:'#a33',color:'#fff'}}>Delete account</button>
+                            <button onClick={doAccountDelete} disabled={!isDeletionTestEnabled && (isDesktop || (accountUser?.auth_provider === 'supabase' && !isAccountDeletionUiEnabled))} style={{background:'#a33',color:'#fff'}}>Delete account</button>
                             <div style={{marginTop:12}}>
                               <h6 style={{margin: '6px 0'}}>Data Subject Access Request (DSAR)</h6>
                               <label style={{display:'inline-flex',alignItems:'center',gap:8}}>

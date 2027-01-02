@@ -1,4 +1,5 @@
 import base64
+import json
 from pathlib import Path
 
 import pytest
@@ -340,3 +341,85 @@ def test_local_helper_pairing_upload_and_snapshot_queue_are_account_scoped(tmp_p
     )
     assert revoked.status_code == 200, revoked.text
     assert client.get("/desktop/local-folder-helper/schedules", headers=helper_headers).status_code == 404
+
+
+def test_account_cleanup_queues_token_bound_helper_unpair_request(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for folder in ("uploads", "outputs", "recipes", "history", "inspections"):
+        (Path("data") / folder).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(desktop_vault, "_root", None)
+    monkeypatch.setattr(desktop_vault, "_master_key", None)
+    monkeypatch.setattr(desktop_vault, "_cloud_mode", False)
+    desktop_vault.initialize_cloud(Path("data"), _cloud_key())
+    monkeypatch.setenv("ENV", "development")
+    monkeypatch.setenv("FALCONBROOM_LOCAL_MODE", "0")
+    user_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    monkeypatch.setattr(fb, "_require_auth", lambda _request: {"id": user_id})
+    client = TestClient(fb.app)
+    paired = client.post(
+        "/desktop/local-folder-helper/pair",
+        headers={
+            "Authorization": "Bearer signed-in-user",
+            "X-FalconBroom-Expected-Account": user_id,
+        },
+        json={"device_name": "test computer"},
+    )
+    assert paired.status_code == 200, paired.text
+    helper_headers = {"Authorization": f"Bearer {paired.json()['device_token']}"}
+
+    fb._delete_local_user_data(user_id)
+
+    pending = client.get("/desktop/local-folder-helper/deletion", headers=helper_headers)
+    assert pending.status_code == 200, pending.text
+    request_id = pending.json()["request_id"]
+    assert pending.json()["required"] is True
+    assert client.get(
+        "/desktop/local-folder-helper/deletion",
+        headers={"Authorization": "Bearer fbh1.invalid"},
+    ).status_code == 401
+    assert client.post(
+        "/desktop/local-folder-helper/deletion/ack",
+        headers=helper_headers,
+        json={"request_id": "3b87c304-bef2-4c79-8ebd-bf26426467aa"},
+    ).status_code == 404
+    acknowledged = client.post(
+        "/desktop/local-folder-helper/deletion/ack",
+        headers=helper_headers,
+        json={"request_id": request_id},
+    )
+    assert acknowledged.status_code == 200, acknowledged.text
+    assert acknowledged.json() == {"acknowledged": True}
+    assert not fb.account_deletion_gate.helper_cleanup_directory().joinpath(
+        f"{paired.json()['device_id']}.json",
+    ).exists()
+
+
+def test_expired_helper_cleanup_requests_are_purged_without_helper_polling(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    request_dir = fb.account_deletion_gate.helper_cleanup_directory()
+    expired_id = f"localhelper_{'a' * 32}"
+    current_id = f"localhelper_{'b' * 32}"
+    base = {
+        "user_id": "6a0d1258-0950-4bbb-a829-0d5718c47e9e",
+        "token_hash": "c" * 64,
+    }
+    (request_dir / f"{expired_id}.json").write_text(
+        json.dumps({
+            **base, "device_id": expired_id,
+            "request_id": "3b87c304-bef2-4c79-8ebd-bf26426467aa",
+            "expires_at": 99,
+        }),
+        encoding="utf-8",
+    )
+    (request_dir / f"{current_id}.json").write_text(
+        json.dumps({
+            **base, "device_id": current_id,
+            "request_id": "4c98d415-cf35-4d8a-9fc0-c0375d378f3f",
+            "expires_at": 101,
+        }),
+        encoding="utf-8",
+    )
+
+    assert fb._purge_expired_local_helper_cleanup_requests(now=100) == 1
+    assert not (request_dir / f"{expired_id}.json").exists()
+    assert (request_dir / f"{current_id}.json").is_file()

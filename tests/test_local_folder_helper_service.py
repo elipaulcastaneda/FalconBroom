@@ -376,3 +376,51 @@ def test_loopback_service_enforces_host_and_origin_and_allows_preflight(tmp_path
         )
         assert preflight.status_code == 200
         assert preflight.headers["access-control-allow-origin"] == trusted_origin
+
+
+def test_online_helper_unpairs_after_receiving_account_deletion_request(monkeypatch):
+    device_id = "localhelper_" + "a" * 32
+    credential = f"fbh1.{device_id}." + "b" * 43
+    request_id = "6a0d1258-0950-4bbb-a829-0d5718c47e9e"
+    config = {
+        "api_url": "https://api.example",
+        "device_id": device_id,
+        "pending": {"old": {"schedule_id": "schedule"}},
+        "seen": {"old": "hash"},
+    }
+    calls = []
+
+    class Response:
+        status_code = 200
+        is_success = True
+
+        def json(self):
+            return {"required": True, "request_id": request_id}
+
+    class Client:
+        async def get(self, url, headers):
+            calls.append(["get", url, headers])
+            return Response()
+
+        async def post(self, url, headers, json):
+            calls.append(["post", url, headers, json])
+            return Response()
+
+    monkeypatch.setattr(local_folder_helper, "_credential", lambda _device_id: credential)
+    monkeypatch.setattr(local_folder_helper, "_clear_local_pairing", lambda value: value.clear())
+
+    assert asyncio.run(local_folder_helper._consume_account_deletion_request(Client(), config))
+    assert config == {}
+    assert calls == [
+        [
+            "get",
+            "https://api.example/desktop/local-folder-helper/deletion",
+            {"Authorization": f"Bearer {credential}"},
+        ],
+        [
+            "post",
+            "https://api.example/desktop/local-folder-helper/deletion/ack",
+            {"Authorization": f"Bearer {credential}"},
+            {"request_id": request_id},
+        ],
+    ]
